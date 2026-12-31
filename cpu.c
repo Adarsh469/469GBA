@@ -1,283 +1,380 @@
-#include <stdbool.h>
-#include <inttypes.h>
-#include <stdio.h>
+#include "internal.h"
 
-#define EWRAM_BASE 0x02000000u
-#define ROM_BASE   0x08000000u
+#define N (UINT32_C(1) << 31)
+#define Z (UINT32_C(1) << 30)
+#define C (UINT32_C(1) << 29)
+#define V (UINT32_C(1) << 28)
+#define T (UINT32_C(1) << 5)
 
-typedef struct {
-    uint32_t r[16];
-    uint32_t fetch_pc;
-} ArmCpu;
-
-typedef struct {
-    uint8_t *ewram;
-    size_t ewram_size;
-    const uint8_t *rom;
-    size_t rom_size;
-} MemoryBus;
-
-static bool try_read_u32_le(const uint8_t *buf, size_t buf_size,
-                            size_t offset, uint32_t *out) {
-    if (!buf || !out || offset > buf_size || buf_size - offset < 4) {
-        fprintf(stderr, "error read buffer at offset %zu\n", offset);
-        return false;
-    }
-
-    *out = (uint32_t)buf[offset]
-         | ((uint32_t)buf[offset + 1] << 8)
-         | ((uint32_t)buf[offset + 2] << 16)
-         | ((uint32_t)buf[offset + 3] << 24);
-    return true;
+static uint32_t sign_extend(uint32_t value, unsigned bits)
+{
+    uint32_t sign = 1u << (bits - 1);
+    return (value ^ sign) - sign;
 }
 
-static bool try_write_u32_le(uint8_t *buf, size_t buf_size,
-                             size_t offset, uint32_t value) {
-    if (!buf || offset > buf_size || buf_size - offset < 4) {
-        fprintf(stderr, "error write buffer at offset %zu\n", offset);
-        return false;
-    }
-
-    buf[offset]     = (uint8_t)(value & 0xFFu);
-    buf[offset + 1] = (uint8_t)((value >> 8) & 0xFFu);
-    buf[offset + 2] = (uint8_t)((value >> 16) & 0xFFu);
-    buf[offset + 3] = (uint8_t)((value >> 24) & 0xFFu);
-    return true;
+static uint32_t ror(uint32_t value, unsigned amount)
+{
+    amount &= 31;
+    return amount ? (value >> amount) | (value << (32 - amount)) : value;
 }
 
-static bool bus_read_u32_le(const MemoryBus *bus, uint32_t addr, uint32_t *out) {
-    if (!bus || !out) {
-        return false;
-    }
-
-    if (addr >= ROM_BASE && (uint64_t)addr - ROM_BASE < bus->rom_size) {
-        size_t offset = (size_t)(addr - ROM_BASE);
-        return try_read_u32_le(bus->rom, bus->rom_size, offset, out);
-    }
-
-    if (addr >= EWRAM_BASE && (uint64_t)addr - EWRAM_BASE < bus->ewram_size) {
-        size_t offset = (size_t)(addr - EWRAM_BASE);
-        return try_read_u32_le(bus->ewram, bus->ewram_size, offset, out);
-    }
-
-    fprintf(stderr, "Bus read unmapped address 0x%08" PRIX32 "\n", addr);
-    return false;
-}
-
-static bool bus_write_u32_le(MemoryBus *bus, uint32_t addr, uint32_t value) {
-    if (!bus) {
-        return false;
-    }
-
-    if (addr >= EWRAM_BASE && (uint64_t)addr - EWRAM_BASE < bus->ewram_size) {
-        size_t offset = (size_t)(addr - EWRAM_BASE);
-        return try_write_u32_le(bus->ewram, bus->ewram_size, offset, value);
-    }
-
-    if (addr >= ROM_BASE && (uint64_t)addr - ROM_BASE < bus->rom_size) {
-        fprintf(stderr, "Bus write rejected: ROM is read-only at 0x%08" PRIX32 "\n",
-                addr);
-        return false;
-    }
-
-    fprintf(stderr, "Bus write unmapped address 0x%08" PRIX32 "\n", addr);
-    return false;
-}
-
-static void cpu_init(ArmCpu *cpu, uint32_t start_pc) {
-    for (int i = 0; i < 16; i++) {
-        cpu->r[i] = 0;
-    }
-    cpu->fetch_pc = start_pc;
-}
-
-static bool cpu_step(ArmCpu *cpu, MemoryBus *bus) {
-    uint32_t pc = cpu->fetch_pc;
-    uint32_t instr;
-
-    if (!bus_read_u32_le(bus, pc, &instr)) {
-        return false;
-    }
-
-    uint32_t next_pc = pc + 4u;
-    uint32_t cond = (instr >> 28) & 0xFu;
-    uint32_t group = (instr >> 26) & 0x3u;
-
-    if (cond != 0xEu) {
-        goto unsupported;
-    }
-
-    switch (group) {
-    case 0u: {
-        // Immediate MOV with no flag update.
-        uint32_t immediate = (instr >> 25) & 1u;
-        uint32_t opcode = (instr >> 21) & 0xFu;
-        uint32_t set_flags = (instr >> 20) & 1u;
-        uint32_t rn = (instr >> 16) & 0xFu;
-        uint32_t rd = (instr >> 12) & 0xFu;
-
-        if (immediate == 0u || opcode != 0xDu ||
-            set_flags != 0u || rn != 0u || rd == 15u) {
-            goto unsupported;
+static uint32_t shift(uint32_t value, unsigned type, unsigned amount,
+                      bool immediate, bool *carry)
+{
+    if (!amount) {
+        if (!immediate || type == 0)
+            return value;
+        if (type == 3) {
+            uint32_t result = (value >> 1) | (*carry ? N : 0);
+            *carry = value & 1;
+            return result;
         }
-
-        uint32_t rotate = ((instr >> 8) & 0xFu) * 2u;
-        uint32_t value = instr & 0xFFu;
-        if (rotate != 0u) {
-            value = (value >> rotate) | (value << (32u - rotate));
-        }
-
-        cpu->r[rd] = value;
-        break;
+        amount = 32;
     }
-
-    case 1u: {
-        // Word LDR or STR with zero offset and no write-back.
-        uint32_t register_offset = (instr >> 25) & 1u;
-        uint32_t pre_index = (instr >> 24) & 1u;
-        uint32_t add_offset = (instr >> 23) & 1u;
-        uint32_t byte_transfer = (instr >> 22) & 1u;
-        uint32_t write_back = (instr >> 21) & 1u;
-        uint32_t load = (instr >> 20) & 1u;
-        uint32_t rn = (instr >> 16) & 0xFu;
-        uint32_t rd = (instr >> 12) & 0xFu;
-        uint32_t offset = instr & 0xFFFu;
-
-        if (register_offset != 0u || pre_index == 0u ||
-            add_offset == 0u || byte_transfer != 0u ||
-            write_back != 0u || offset != 0u || rn == 15u || rd == 15u) {
-            goto unsupported;
-        }
-
-        uint32_t addr = cpu->r[rn];
-        if (load != 0u) {
-            uint32_t value;
-            if (!bus_read_u32_le(bus, addr, &value)) {
-                return false;
-            }
-            cpu->r[rd] = value;
-        } else {
-            if (!bus_write_u32_le(bus, addr, cpu->r[rd])) {
-                return false;
-            }
-        }
-
-        break;
+    switch (type) {
+    case 0:
+        *carry = amount <= 32 && ((value >> (32 - amount)) & 1);
+        return amount < 32 ? value << amount : 0;
+    case 1:
+        *carry = amount <= 32 && ((value >> (amount - 1)) & 1);
+        return amount < 32 ? value >> amount : 0;
+    case 2: {
+        uint32_t fill = value & N ? UINT32_MAX : 0;
+        if (amount > 32)
+            amount = 32;
+        *carry = (value >> (amount - 1)) & 1;
+        return amount == 32 ? fill : (value >> amount) | (fill << (32 - amount));
     }
-
-    case 2u: {
-        // ARM B: bits 27–25 are 101, and bit 24 (link) is zero.
-        if (((instr >> 24) & 0xFu) != 0xAu) {
-            goto unsupported;
-        }
-
-        // Sign-extend the encoded 24-bit offset before converting to bytes.
-        int32_t word_offset = (int32_t)(instr & 0x00FFFFFFu);
-        if ((word_offset & 0x00800000) != 0) {
-            word_offset -= 0x01000000;
-        }
-
-        int32_t byte_offset = word_offset * 4;
-        next_pc = pc + 8u + (uint32_t)byte_offset;
-        break;
-    }
-
     default:
-        goto unsupported;
+        value = ror(value, amount);
+        *carry = (value & N) != 0;
+        return value;
     }
+}
 
-    cpu->fetch_pc = next_pc;
+static bool condition(const Cpu *cpu, unsigned cond)
+{
+    bool n = cpu->cpsr & N, z = cpu->cpsr & Z;
+    bool c = cpu->cpsr & C, v = cpu->cpsr & V;
+    switch (cond) {
+    case 0: return z;
+    case 1: return !z;
+    case 2: return c;
+    case 3: return !c;
+    case 4: return n;
+    case 5: return !n;
+    case 6: return v;
+    case 7: return !v;
+    case 8: return c && !z;
+    case 9: return !c || z;
+    case 10: return n == v;
+    case 11: return n != v;
+    case 12: return !z && n == v;
+    case 13: return z || n != v;
+    default: return cond == 14;
+    }
+}
+
+static void nz(Cpu *cpu, uint32_t value)
+{
+    cpu->cpsr = (cpu->cpsr & ~(N | Z)) | (value & N) | (value == 0 ? Z : 0);
+}
+
+static uint32_t add(Cpu *cpu, uint32_t a, uint32_t b, bool carry, bool flags)
+{
+    uint64_t sum = (uint64_t)a + b + carry;
+    uint32_t value = (uint32_t)sum;
+    if (flags) {
+        nz(cpu, value);
+        cpu->cpsr = (cpu->cpsr & ~(C | V)) | (sum >> 32 ? C : 0) |
+                    ((~(a ^ b) & (a ^ value) & N) ? V : 0);
+    }
+    return value;
+}
+
+static uint32_t alu(Cpu *cpu, unsigned op, uint32_t a, uint32_t b,
+                    bool carry, bool flags)
+{
+    bool old_carry = cpu->cpsr & C;
+    uint32_t result;
+    switch (op) {
+    case 0: case 8: result = a & b; break;
+    case 1: case 9: result = a ^ b; break;
+    case 2: case 10: return add(cpu, a, ~b, true, flags);
+    case 3: return add(cpu, b, ~a, true, flags);
+    case 4: case 11: return add(cpu, a, b, false, flags);
+    case 5: return add(cpu, a, b, old_carry, flags);
+    case 6: return add(cpu, a, ~b, old_carry, flags);
+    case 7: return add(cpu, b, ~a, old_carry, flags);
+    case 12: result = a | b; break;
+    case 13: result = b; break;
+    case 14: result = a & ~b; break;
+    default: result = ~b; break;
+    }
+    if (flags) {
+        nz(cpu, result);
+        cpu->cpsr = (cpu->cpsr & ~C) | (carry ? C : 0);
+    }
+    return result;
+}
+
+static uint32_t reg(const Cpu *cpu, unsigned index, uint32_t visible_pc)
+{
+    return index == 15 ? visible_pc : cpu->r[index];
+}
+
+static void set_reg(Cpu *cpu, unsigned index, uint32_t value)
+{
+    if (index == 15)
+        value &= cpu->cpsr & T ? ~1u : ~3u;
+    cpu->r[index] = value;
+}
+
+static void exchange(Cpu *cpu, uint32_t target)
+{
+    cpu->cpsr = (cpu->cpsr & ~T) | (target & 1 ? T : 0);
+    set_reg(cpu, 15, target);
+}
+
+static bool memory(Gba *gba, unsigned rd, uint32_t pc, uint32_t address,
+                   unsigned width, bool load, bool signed_load)
+{
+    uint32_t aligned = address & ~(width - 1);
+    uint32_t value;
+    if (load) {
+        if (signed_load && width == 2 && (address & 1)) {
+            width = 1;
+            aligned = address;
+        }
+        if (!bus_read(gba, aligned, width, &value))
+            goto fault;
+        if (signed_load)
+            value = sign_extend(value, width * 8);
+        else if (address != aligned)
+            value = ror(value, 8 * (address - aligned));
+        set_reg(&gba->cpu, rd, value);
+    } else if (!bus_write(gba, aligned, width, reg(&gba->cpu, rd, pc))) {
+        goto fault;
+    }
     return true;
 
-unsupported:
-    fprintf(stderr, "Unsupported instruction 0x%08" PRIX32
-                    " at 0x%08" PRIX32 "\n", instr, pc);
+fault:
+    gba->fault.kind = GBA_FAULT_DATA;
+    gba->fault.data_address = address;
     return false;
 }
 
-static bool test_branch(void) {
-    const uint8_t rom[] = {
-        0x01, 0x00, 0x00, 0xEA, // +0x00: B to +0x0C
-        0x01, 0x00, 0xA0, 0xE3, // +0x04: MOV R0, #1 (skipped)
-        0x02, 0x00, 0xA0, 0xE3, // +0x08: MOV R0, #2 (skipped)
-        0x07, 0x00, 0xA0, 0xE3, // +0x0C: MOV R0, #7
-        0xFD, 0xFF, 0xFF, 0xEA  // +0x10: B back to +0x0C
-    };
-
-    MemoryBus bus = {
-        .rom = rom,
-        .rom_size = sizeof(rom),
-    };
-
-    ArmCpu cpu;
-    cpu_init(&cpu, ROM_BASE);
-
-    return cpu_step(&cpu, &bus) &&
-           cpu.fetch_pc == ROM_BASE + 0x0Cu &&
-           cpu_step(&cpu, &bus) &&
-           cpu.r[0] == 7u &&
-           cpu.fetch_pc == ROM_BASE + 0x10u &&
-           cpu_step(&cpu, &bus) &&
-           cpu.fetch_pc == ROM_BASE + 0x0Cu;
-}
-
-int main(void) {
-    const uint8_t rom[] = {
-        0x07, 0x00, 0xA0, 0xE3, // MOV R0, #7
-        0x02, 0x14, 0xA0, 0xE3, // MOV R1, #0x02000000
-        0x00, 0x00, 0x81, 0xE5, // STR R0, [R1]
-        0x00, 0x20, 0x91, 0xE5  // LDR R2, [R1]
-    };
-    uint8_t ewram[16] = {0};
-
-    MemoryBus bus = {
-        .ewram = ewram,
-        .ewram_size = sizeof(ewram),
-        .rom = rom,
-        .rom_size = sizeof(rom),
-    };
-
-    uint32_t word;
-    if (!bus_read_u32_le(&bus, ROM_BASE + 4u, &word) ||
-        word != 0xE3A01402u) {
-        fprintf(stderr, "ROM address translation check failed\n");
-        return 1;
-    }
-
-    // This deliberately triggers the bus's ROM-write diagnostic.
-    if (bus_write_u32_le(&bus, ROM_BASE, 0u)) {
-        fprintf(stderr, "ROM write protection check failed\n");
-        return 1;
-    }
-
-    ArmCpu cpu;
-    cpu_init(&cpu, ROM_BASE);
-
-    for (size_t i = 0; i < sizeof(rom) / 4u; i++) {
-        if (!cpu_step(&cpu, &bus)) {
-            return 1;
+static bool arm_transfer(Gba *gba, uint32_t ins, uint32_t pc, bool extra)
+{
+    Cpu *cpu = &gba->cpu;
+    unsigned rn = (ins >> 16) & 15, rd = (ins >> 12) & 15;
+    bool pre = ins & (1u << 24), writeback = ins & (1u << 21);
+    bool load = ins & (1u << 20), up = ins & (1u << 23);
+    bool signed_load = false;
+    unsigned width;
+    uint32_t offset;
+    if (extra) {
+        unsigned kind = (ins >> 5) & 3;
+        bool immediate = ins & (1u << 22);
+        if (!kind || (!load && kind != 1) || (!immediate && (ins & 0xf00)))
+            return false;
+        width = kind == 2 ? 1 : 2;
+        signed_load = kind >= 2;
+        offset = immediate ? ((ins >> 4) & 0xf0) | (ins & 15)
+                           : reg(cpu, ins & 15, pc);
+    } else {
+        width = ins & (1u << 22) ? 1 : 4;
+        offset = ins & 0xfff;
+        if (ins & (1u << 25)) {
+            if (ins & 0x10)
+                return false;
+            bool carry = cpu->cpsr & C;
+            offset = shift(reg(cpu, ins & 15, pc), (ins >> 5) & 3,
+                           (ins >> 7) & 31, true, &carry);
         }
     }
+    if ((rd == 15 && width != 4) ||
+        ((!pre || writeback) && (rn == 15 || (load && rn == rd))) ||
+        (extra && !pre && writeback))
+        return false;
+    uint32_t base = reg(cpu, rn, pc);
+    uint32_t updated = up ? base + offset : base - offset;
+    if (!memory(gba, rd, pc + 4, pre ? updated : base, width, load, signed_load))
+        return false;
+    if (!pre || writeback)
+        cpu->r[rn] = updated;
+    return true;
+}
 
-    if (cpu.r[0] != 7u || cpu.r[1] != EWRAM_BASE ||
-        cpu.r[2] != 7u || cpu.fetch_pc != ROM_BASE + 16u ||
-        ewram[0] != 0x07u || ewram[1] != 0u ||
-        ewram[2] != 0u || ewram[3] != 0u) {
-        fprintf(stderr, "ROM-to-EWRAM round trip failed\n");
-        return 1;
+static bool arm(Gba *gba, uint32_t ins, uint32_t pc)
+{
+    Cpu *cpu = &gba->cpu;
+    unsigned cond = ins >> 28;
+    if (cond == 15)
+        return false;
+    if (!condition(cpu, cond))
+        return true;
+    if ((ins & 0x0ffffff0) == 0x012fff10) {
+        exchange(cpu, reg(cpu, ins & 15, pc));
+        return true;
     }
-
-    printf("Passed: R2=%" PRIu32 ", fetch_pc=0x%08" PRIX32
-           ", EWRAM[0..3]=%02X %02X %02X %02X\n",
-           cpu.r[2], cpu.fetch_pc,
-           (unsigned)ewram[0], (unsigned)ewram[1],
-           (unsigned)ewram[2], (unsigned)ewram[3]);
-
-    if (!test_branch()) {
-        fprintf(stderr, "ARM branch test failed\n");
-        return 1;
+    if ((ins & 0x0e000000) == 0x0a000000) {
+        if (ins & (1u << 24))
+            cpu->r[14] = pc - 4;
+        set_reg(cpu, 15, pc + sign_extend(ins & 0xffffff, 24) * 4);
+        return true;
     }
-    puts("ARM branch test passed");
+    if ((ins & 0x0c000000) == 0x04000000)
+        return arm_transfer(gba, ins, pc, false);
+    if ((ins & 0x0e000090) == 0x00000090)
+        return arm_transfer(gba, ins, pc, true);
+    if (ins & 0x0c000000)
+        return false;
 
-    return 0;
+    unsigned op = (ins >> 21) & 15, rd = (ins >> 12) & 15;
+    unsigned rn = (ins >> 16) & 15;
+    bool flags = ins & (1u << 20);
+    bool test = op >= 8 && op <= 11;
+    if ((test && (!flags || rd != 0)) || (!test && flags && rd == 15))
+        return false;
+    bool carry = cpu->cpsr & C;
+    uint32_t operand, a = reg(cpu, rn, pc);
+    if (ins & (1u << 25)) {
+        unsigned rotate = ((ins >> 8) & 15) * 2;
+        operand = ror(ins & 255, rotate);
+        if (rotate)
+            carry = (operand & N) != 0;
+    } else {
+        bool by_register = ins & 0x10;
+        unsigned rs = (ins >> 8) & 15;
+        if (by_register && rs == 15)
+            return false;
+        if (by_register)
+            a = reg(cpu, rn, pc + 4);
+        unsigned amount = by_register ? cpu->r[rs] & 255 : (ins >> 7) & 31;
+        operand = shift(reg(cpu, ins & 15, pc + (by_register ? 4 : 0)),
+                        (ins >> 5) & 3, amount, !by_register, &carry);
+    }
+    uint32_t result = alu(cpu, op, a, operand, carry, flags);
+    if (!test)
+        set_reg(cpu, rd, result);
+    return true;
+}
+
+static void thumb_alu(Cpu *cpu, unsigned ins)
+{
+    unsigned op = (ins >> 6) & 15, rd = ins & 7;
+    uint32_t a = cpu->r[rd], b = cpu->r[(ins >> 3) & 7];
+    bool carry = cpu->cpsr & C;
+    switch (op) {
+    case 2: case 3: case 4: case 7:
+        b = shift(a, op == 7 ? 3 : op - 2, b & 255, false, &carry);
+        cpu->r[rd] = alu(cpu, 13, 0, b, carry, true);
+        return;
+    case 8: alu(cpu, 8, a, b, carry, true); return;
+    case 9: cpu->r[rd] = add(cpu, 0, ~b, true, true); return;
+    case 10: case 11: alu(cpu, op, a, b, carry, true); return;
+    case 13: cpu->r[rd] = a * b; nz(cpu, cpu->r[rd]); return;
+    default: cpu->r[rd] = alu(cpu, op, a, b, carry, true); return;
+    }
+}
+
+static bool thumb(Gba *gba, unsigned ins, uint32_t pc)
+{
+    Cpu *cpu = &gba->cpu;
+    unsigned rd = ins & 7, rs = (ins >> 3) & 7;
+    bool carry = cpu->cpsr & C;
+    if ((ins & 0xe000) == 0) {
+        if ((ins & 0x1800) == 0x1800) {
+            unsigned field = (ins >> 6) & 7;
+            uint32_t b = ins & 0x400 ? field : cpu->r[field];
+            cpu->r[rd] = alu(cpu, ins & 0x200 ? 2 : 4, cpu->r[rs], b, carry, true);
+        } else {
+            uint32_t b = shift(cpu->r[rs], (ins >> 11) & 3,
+                               (ins >> 6) & 31, true, &carry);
+            cpu->r[rd] = alu(cpu, 13, 0, b, carry, true);
+        }
+    } else if ((ins & 0xe000) == 0x2000) {
+        static const unsigned ops[] = {13, 10, 4, 2};
+        unsigned op = ops[(ins >> 11) & 3];
+        rd = (ins >> 8) & 7;
+        uint32_t value = alu(cpu, op, cpu->r[rd], ins & 255, carry, true);
+        if (op != 10)
+            cpu->r[rd] = value;
+    } else if ((ins & 0xfc00) == 0x4000) {
+        thumb_alu(cpu, ins);
+    } else if ((ins & 0xfc00) == 0x4400) {
+        unsigned op = (ins >> 8) & 3;
+        rd |= (ins >> 4) & 8;
+        uint32_t b = reg(cpu, (ins >> 3) & 15, pc);
+        if (op == 3) {
+            if (ins & 0x87)
+                return false;
+            exchange(cpu, b);
+        } else if (op == 1) {
+            alu(cpu, 10, reg(cpu, rd, pc), b, carry, true);
+        } else {
+            set_reg(cpu, rd, op == 0 ? reg(cpu, rd, pc) + b : b);
+        }
+    } else if ((ins & 0xf800) == 0x4800) {
+        return memory(gba, (ins >> 8) & 7, pc, (pc & ~3u) + (ins & 255) * 4,
+                      4, true, false);
+    } else if ((ins & 0xf000) == 0x5000) {
+        static const unsigned widths[] = {4, 2, 1, 1, 4, 2, 1, 2};
+        unsigned op = (ins >> 9) & 7;
+        return memory(gba, rd, pc, cpu->r[rs] + cpu->r[(ins >> 6) & 7],
+                      widths[op], op >= 3, op == 3 || op == 7);
+    } else if ((ins & 0xe000) == 0x6000 || (ins & 0xf000) == 0x8000) {
+        unsigned width = ins & 0x8000 ? 2 : ins & 0x1000 ? 1 : 4;
+        return memory(gba, rd, pc, cpu->r[rs] + ((ins >> 6) & 31) * width,
+                      width, ins & 0x800, false);
+    } else if ((ins & 0xf000) == 0x9000) {
+        return memory(gba, (ins >> 8) & 7, pc, cpu->r[13] + (ins & 255) * 4,
+                      4, ins & 0x800, false);
+    } else if ((ins & 0xf000) == 0xa000) {
+        cpu->r[(ins >> 8) & 7] = (ins & 0x800 ? cpu->r[13] : pc & ~3u) +
+                                  (ins & 255) * 4;
+    } else if ((ins & 0xff00) == 0xb000) {
+        unsigned amount = (ins & 127) * 4;
+        cpu->r[13] += ins & 128 ? 0u - amount : amount;
+    } else if ((ins & 0xf000) == 0xd000) {
+        unsigned cond = (ins >> 8) & 15;
+        if (cond >= 14)
+            return false;
+        if (condition(cpu, cond))
+            set_reg(cpu, 15, pc + sign_extend(ins & 255, 8) * 2);
+    } else if ((ins & 0xf800) == 0xe000) {
+        set_reg(cpu, 15, pc + sign_extend(ins & 0x7ff, 11) * 2);
+    } else if ((ins & 0xf800) == 0xf000) {
+        cpu->r[14] = pc + sign_extend(ins & 0x7ff, 11) * 4096;
+    } else if ((ins & 0xf800) == 0xf800) {
+        set_reg(cpu, 15, cpu->r[14] + (ins & 0x7ff) * 2);
+        cpu->r[14] = (pc - 2) | 1;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool cpu_step(Gba *gba)
+{
+    Cpu *cpu = &gba->cpu;
+    bool is_thumb = cpu->cpsr & T;
+    uint32_t address = cpu->r[15], opcode;
+    unsigned width = is_thumb ? 2 : 4;
+    if (!bus_fetch(gba, address, width, &opcode)) {
+        gba->fault = (GbaFault){.kind = GBA_FAULT_FETCH, .address = address,
+                                .thumb = is_thumb};
+        return false;
+    }
+    cpu->r[15] += width;
+    if (is_thumb ? thumb(gba, opcode, address + 4) : arm(gba, opcode, address + 8))
+        return true;
+    gba->fault.address = address;
+    gba->fault.opcode = opcode;
+    gba->fault.thumb = is_thumb;
+    gba->fault.has_opcode = true;
+    if (gba->fault.kind == GBA_FAULT_NONE)
+        gba->fault.kind = GBA_FAULT_OPCODE;
+    return false;
 }

@@ -1,58 +1,73 @@
 # GBA469
 
-A Game Boy Advance emulator project written in C. The current program runs
-small ARM instruction sequences embedded in the source and checks the results.
-It currently starts directly at the cartridge address with registers cleared by
-the test harness.
+GBA469 is a C11 Game Boy Advance emulator for small homebrew cartridges. The
+desktop app uses SDL2 for keyboard input, nearest-neighbor integer scaling, and
+frame pacing at about 59.74 frames per second.
 
 ## Build and run
 
+Install a C11 compiler, Make, pkg-config, SDL2 development headers, and Python 3.
+Python builds the demo cartridge using the standard library.
+
 ```sh
-cc -std=c11 -Wall -Wextra -Wpedantic cpu.c -o gba-demo
-./gba-demo
+make
+make demo-rom
+./gba469 demo.gba
+./gba469 --headless --frames 10 demo.gba
+make test
 ```
 
-The demo reports `R2=7`, shows the four bytes written to RAM as `07 00 00 00`,
-and prints `ARM branch test passed`. It also attempts a write to the read-only
-cartridge region on purpose, so a `Bus write rejected` message is expected.
+Use `./gba469 ROM.gba` to open another cartridge. The core accepts files from
+192 bytes through 32 MiB. Headless mode runs a fixed frame count without
+initializing SDL. The desktop also accepts `--frames N` for bounded runs.
 
-## What each file does
+## Square Chase
 
-| File | Role |
+Use the D-pad to move the blue square onto the red target. The square turns
+green when it reaches the target. Start resets the board. The generated ROM
+contains ARM startup and Thumb gameplay, including VBlank polling and VRAM
+drawing. It is designed for direct cartridge boot and omits the BIOS logo data.
+
+| Keyboard | GBA |
 | --- | --- |
-| [`cpu.c`](cpu.c) | Holds the CPU state, the memory bus, and the built-in checks. |
-| [`README.md`](README.md) | Explains each source file and tracks what we add as the emulator grows. |
-| `a.out` | An existing compiled executable. The build command above creates a fresh executable called `gba-demo`. |
+| Arrow keys | D-pad |
+| Z / X | A / B |
+| A / S | L / R |
+| Enter | Start |
+| Backspace | Select |
 
-### Inside `cpu.c`
+The desktop clears held buttons on focus loss.
 
-- **CPU state.** `ArmCpu` stores 16 register slots and a separate `fetch_pc`,
-  the address of the instruction to fetch on the next step. `cpu_init`
-  clears the register slots and sets that starting address.
-- **Memory bus.** `MemoryBus` connects emulated addresses to C byte arrays.
-  Cartridge ROM starts at `0x08000000` and external work RAM (EWRAM) starts at
-  `0x02000000`. The bus subtracts the region's base to find the array index.
-  The word helpers check bounds and read or write four bytes in little-endian
-  order, with the least significant byte first.
-- **Instruction execution.** `cpu_step` fetches one 32-bit instruction, checks
-  its bit fields to identify the operation, executes it, and updates
-  `fetch_pc`. It currently handles unconditional immediate `MOV`, zero-offset
-  word `LDR` and `STR`, and `B` without link. A regular step advances by four
-  bytes. A branch uses the instruction address plus eight and its encoded
-  signed offset. Unsupported instructions stop the demo with a diagnostic.
-- **Built-in checks.** `main` runs `MOV R0, #7`, loads the EWRAM address into
-  `R1`, stores `R0` at that address, and loads the word back into `R2`.
-  `test_branch` checks a forward jump that skips two instructions and a
-  backward jump that returns to the same destination.
+## Core and supported hardware
 
-## Build notes
+`gba.h` exposes the SDL-free core. Create a machine, load a ROM from memory or
+file, set the ten-bit pressed-button mask, and step one frame at a time.
+The framebuffer holds 240×160 opaque ARGB8888 pixels. A failed frame exposes
+the fetch address, instruction state, and opcode when available. A data
+access fault also gives the data address. Reset retains the cartridge and
+reinitializes the machine in ARM System mode at `0x08000000` with its stack
+at `0x03007f00`.
 
-**Current milestone.** The built-in checks cover ROM address translation, ROM
-write rejection, a RAM store/load round trip, and branches in both directions.
+- **ARM:** condition codes, NZCV, data processing with immediate and
+  register-controlled shifts, byte/halfword/word loads and stores, signed
+  byte/halfword loads, B, BL, and BX.
+- **Thumb:** immediate and register arithmetic, shifts, logical operations,
+  comparisons, high-register ADD/CMP/MOV, literal loads, register/immediate/SP
+  offset transfers, PC/SP address arithmetic, conditional and unconditional
+  branches, BL, and BX.
+- **Bus:** little-endian EWRAM, IWRAM, I/O, palette RAM, VRAM, OAM, and three
+  cartridge windows, with RAM mirrors and width-sensitive video memory writes.
+  Unmapped data accesses and ROM writes fault. Cartridge reads beyond the
+  loaded image also fault.
+- **LCD and keypad:** untransformed Mode 3 BG2 bitmap scanlines, forced blank,
+  DISPCNT, DISPSTAT, VCOUNT, and active-low KEYINPUT. Timing uses 1232 cycles
+  per line and 228 lines per frame, with one provisional cycle per executed
+  instruction or skipped conditional instruction.
 
-**Next milestone.** Add arithmetic and CPU status flags, then use those flags
-to run conditional instructions in a small test program. Later milestones
-include Thumb instructions, cartridge file loading, and the graphics, input,
-and timing needed to run a game. As files are added or split, this guide will
-record what each file owns, how it connects to the emulator, and how to check
-the new behavior.
+CPU timing excludes wait states and pipeline costs. Other I/O registers are
+passive storage within the mapped I/O range. BIOS, IRQs, exceptions, other
+display modes, affine transforms, sprites, DMA, audio, saves, and general
+commercial compatibility are future work.
+
+Hardware references are the [ARM7TDMI Technical Reference Manual](https://documentation-service.arm.com/static/5f4786a179ff4c392c0ff819)
+and [GBATEK](https://mgba-emu.github.io/gbatek/).

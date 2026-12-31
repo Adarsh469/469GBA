@@ -1,0 +1,26 @@
+CC ?= cc
+PYTHON ?= python3
+CFLAGS ?= -O2
+WARNINGS = -std=c11 -Wall -Wextra -Wpedantic -Werror
+CORE = gba.c cpu.c bus.c display.c cartridge.c
+HEADERS = gba.h internal.h
+
+.PHONY: all test demo-rom clean
+all: gba469
+
+gba469: desktop.c $(CORE) $(HEADERS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $$(pkg-config --cflags sdl2) $(LDFLAGS) -o $@ desktop.c $(CORE) $$(pkg-config --libs sdl2) $(LDLIBS)
+
+tests: tests.c $(CORE) $(HEADERS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARNINGS) $(LDFLAGS) -o $@ tests.c $(CORE) $(LDLIBS)
+
+demo.gba: demo.py
+	$(PYTHON) demo.py $@
+
+demo-rom: demo.gba
+
+test: tests demo.gba
+	./tests demo.gba
+
+clean:
+	rm -f gba469 tests demo.gba

@@ -1,0 +1,6 @@
+/gba469
+/tests
+*.gba
+a.out
+*.o
+__pycache__/
