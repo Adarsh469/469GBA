@@ -475,6 +475,26 @@ static void timer_bus_fixture(Gba *gba)
     CHECK(gba->cycles == 67 && read_at(gba, 0x04000100, 2) == 0x567a);
 }
 
+static void display_bus_fixture(Gba *gba)
+{
+    gba_reset(gba);
+    write_at(gba, 0x03000000, 2, 0x8808); /* LDRH r0,[r1] */
+    gba->cpu.r[1] = 0x04000004;
+    gba->cpu.r[15] = 0x03000000;
+    gba->cpu.cpsr |= 32;
+    gba->cycle = HBLANK_START - 2;
+    scheduler_step(gba);
+    CHECK(!(gba->cpu.r[0] & 2) && (read_at(gba, 0x04000004, 2) & 2));
+
+    gba_reset(gba);
+    gba->cycle = HBLANK_START - 3;
+    write_at(gba, 0x040000bc, 4, 0x04000004);
+    write_at(gba, 0x040000c0, 4, 0x03000000);
+    write_at(gba, 0x040000c4, 4, 0x80000001);
+    scheduler_step(gba);
+    CHECK(!(read_at(gba, 0x03000000, 2) & 2) && (read_at(gba, 0x04000004, 2) & 2));
+}
+
 static void scheduler_fixture(Gba *gba)
 {
     const uint32_t loop[] = {0xeafffffe};
@@ -767,6 +787,7 @@ int main(int argc, char **argv)
     register_reset_fixture(gba);
     synthetic_bios();
     timer_bus_fixture(gba);
+    display_bus_fixture(gba);
     scheduler_fixture(gba);
     capture_fixture(gba);
     video_fixture(gba);

@@ -101,12 +101,14 @@ timer and review follow-ups.
 | Multiply long | 52 / 72 | 52 / 72 |
 | BIOS math | 615 / 615 | 615 / 615 |
 | DMA | 1148 / 1256 | 1148 / 1256 |
-| Miscellaneous edge cases | 7 / 10 | 3 / 10 |
+| Miscellaneous edge cases | 7 / 10 | 6 / 10 |
 
-The miscellaneous regression is in the HBlank-bit-start timing test. Its
-reported transition values changed after the timer-bus correction. The suite's
-video group provides visual checks without an aggregate counter. The original
-framebuffer tests cover modes 0–5.
+The timer change initially took the miscellaneous group from 7/10 to 3/10.
+Applying the same I/O sampling edge to CPU and DMA recovered HBlank flips 2–5
+while retaining the HBlank-start pass. Flips 1 and 6 still differ, and the DMA
+prefetch edge reads are unchanged. The suite's video group provides visual
+checks without an aggregate counter. The original framebuffer tests cover
+modes 0–5.
 
 ## Hardware coverage and limits
 

@@ -126,11 +126,6 @@ void io_written(Gba *gba, unsigned offset, unsigned width, unsigned old_control)
     }
 }
 
-bool timer_counter_address(uint32_t address)
-{
-    return (address & ~0xdu) == 0x04000100;
-}
-
 static void tick_timers(Gba *gba)
 {
     static const unsigned divisor[] = {1, 64, 256, 1024};
@@ -177,8 +172,8 @@ static void transfer(Gba *gba, unsigned channel)
     if (!dma->sequential)
         advance(gba, 2);
     unsigned read_cycles = bus_cycles(gba, src, width, dma->sequential);
-    bool timer_read = timer_counter_address(src);
-    advance(gba, read_cycles - timer_read);
+    bool io_read = io_bus_address(src);
+    advance(gba, read_cycles - io_read);
     if (!dma->sequential && width == 2 && eeprom_address(gba, dst))
         eeprom_begin(gba, dma->remaining);
     if (src >= 0x02000000 && src < 0x0e000000) {
@@ -187,7 +182,7 @@ static void transfer(Gba *gba, unsigned channel)
     } else {
         value = width == 2 && (dst & 2) ? dma->latch >> 16 : dma->latch;
     }
-    advance(gba, bus_cycles(gba, dst, width, dma->sequential) + timer_read);
+    advance(gba, bus_cycles(gba, dst, width, dma->sequential) + io_read);
     bus_write(gba, dst, width, value);
     dma->sequential = true;
     if (src_mode < 2)

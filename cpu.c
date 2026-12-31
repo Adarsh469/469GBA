@@ -224,11 +224,10 @@ static void data_cycles(Gba *gba, uint32_t address, unsigned width, bool sequent
         if (!(gba->io[0x205] & 0x40))
             gba->fetch_sequential = false;
     }
-    /* MMIO timer reads sample the counter before the closing clock edge. */
-    bool timer_read = load && timer_counter_address(address);
-    gba->step_cycles += cycles - timer_read;
+    bool io_read = load && io_bus_address(address);
+    gba->step_cycles += cycles - io_read;
     cpu_sync(gba);
-    gba->step_cycles += timer_read;
+    gba->step_cycles += io_read;
 }
 
 static void internal_cycles(Gba *gba, unsigned cycles)

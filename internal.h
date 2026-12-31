@@ -106,7 +106,11 @@ void dma_fifo(Gba *gba, unsigned fifo);
 void io_written(Gba *gba, unsigned offset, unsigned width, unsigned old_control);
 unsigned bus_cycles(const Gba *gba, uint32_t address, unsigned width, bool sequential);
 void cpu_sync(Gba *gba);
-bool timer_counter_address(uint32_t address);
+/* I/O reads sample the register before the closing bus clock edge. */
+static inline bool io_bus_address(uint32_t address)
+{
+    return address >> 24 == 4;
+}
 void cpu_prefetch(Gba *gba, unsigned idle);
 void scheduler_step(Gba *gba);
 size_t save_size(GbaSaveType type);
