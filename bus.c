@@ -37,7 +37,17 @@ static bool read_byte(const Gba *gba, uint32_t address, uint8_t *out)
             *out = (uint8_t)(gba->timers[(offset - 0x100) / 4].counter >> (8 * (offset & 1)));
             return true;
         }
+        if (offset >= 0x90 && offset < 0xa0) {
+            *out = gba->audio.wave[!(gba->io[0x70] & 64)][offset - 0x90];
+            return true;
+        }
         switch (offset) {
+        case 0x84:
+            *out = gba->io[0x84] & 128;
+            for (unsigned i = 0; i < 4; ++i)
+                if (gba->audio.psg[i].enabled)
+                    *out |= 1u << i;
+            return true;
         case 4: *out = (uint8_t)display_status(gba); return true;
         case 6: *out = (uint8_t)gba->line; return true;
         case 7: *out = 0; return true;
@@ -80,6 +90,10 @@ static void write_byte(Gba *gba, uint32_t address, uint8_t value)
     case 2: gba->ewram[offset & 0x3ffff] = value; break;
     case 3: gba->iwram[offset & 0x7fff] = value; break;
     case 4:
+        if (offset >= 0x60 && offset < 0xa8) {
+            audio_write(gba, offset, value);
+            break;
+        }
         if (offset == 0x202 || offset == 0x203) {
             gba->io[offset] &= (uint8_t)~value;
             break;

@@ -39,6 +39,9 @@ void gba_reset(Gba *gba)
     memset(gba->ewram, 0, sizeof(gba->ewram));
     memset(gba->iwram, 0, sizeof(gba->iwram));
     memset(gba->io, 0, sizeof(gba->io));
+    gba->io[0x21] = gba->io[0x27] = gba->io[0x31] = gba->io[0x37] = 1;
+    gba->io[0x89] = 2;
+    memset(&gba->audio, 0, sizeof(gba->audio));
     memset(gba->palette, 0, sizeof(gba->palette));
     memset(gba->vram, 0, sizeof(gba->vram));
     memset(gba->oam, 0, sizeof(gba->oam));

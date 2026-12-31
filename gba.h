@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { GBA_WIDTH = 240, GBA_HEIGHT = 160 };
+enum { GBA_WIDTH = 240, GBA_HEIGHT = 160, GBA_AUDIO_RATE = 32768 };
 enum {
     GBA_A = 1, GBA_B = 2, GBA_SELECT = 4, GBA_START = 8,
     GBA_RIGHT = 16, GBA_LEFT = 32, GBA_UP = 64, GBA_DOWN = 128,
@@ -33,6 +33,7 @@ void gba_set_buttons(Gba *gba, uint16_t pressed);
 bool gba_run_frame(Gba *gba);
 const GbaFault *gba_fault(const Gba *gba);
 /* Row-major, opaque ARGB8888. */
+size_t gba_read_audio(Gba *gba, int16_t *stereo, size_t frames);
 const uint32_t *gba_framebuffer(const Gba *gba);
 
 #endif

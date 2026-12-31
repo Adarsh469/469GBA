@@ -26,6 +26,26 @@ typedef struct {
     bool pending, sequential;
 } Dma;
 
+typedef struct {
+    uint8_t data[32], read, count;
+    int8_t sample;
+} AudioFifo;
+
+typedef struct {
+    uint32_t phase;
+    unsigned length, volume, envelope, frequency, shadow, sweep;
+    uint16_t lfsr;
+    bool enabled;
+} PsgChannel;
+
+typedef struct {
+    AudioFifo fifo[2];
+    PsgChannel psg[4];
+    int16_t samples[4096][2];
+    uint8_t wave[2][16];
+    unsigned read, count, sequencer;
+} Audio;
+
 struct Gba {
     uint8_t *rom;
     size_t rom_size;
@@ -42,6 +62,7 @@ struct Gba {
     unsigned step_cycles;
     Timer timers[4];
     Dma dma[4];
+    Audio audio;
     bool halted, key_match, fetch_sequential, hle_irq;
     uint16_t wait_irq;
     uint32_t irq_saved[6];
@@ -72,6 +93,10 @@ void dma_fifo(Gba *gba, unsigned fifo);
 void io_written(Gba *gba, unsigned offset, unsigned width, unsigned old_control);
 unsigned bus_cycles(const Gba *gba, uint32_t address, unsigned width, bool sequential);
 void scheduler_step(Gba *gba);
+void video_scanline(Gba *gba);
+void audio_tick(Gba *gba);
+void audio_timer(Gba *gba, unsigned timer);
+void audio_write(Gba *gba, unsigned offset, uint8_t value);
 bool display_tick(Gba *gba);
 uint16_t display_status(const Gba *gba);
 

@@ -111,6 +111,7 @@ static void tick_timers(Gba *gba)
         carry = increment && ++timer->counter == 0;
         if (carry) {
             timer->counter = (uint16_t)le16(gba->io + base);
+            audio_timer(gba, i);
             if (control & 0x40)
                 irq_raise(gba, 8u << i);
         }
@@ -123,6 +124,8 @@ static void advance(Gba *gba, unsigned cycles)
         ++gba->cycles;
         tick_timers(gba);
         gba->frames += display_tick(gba);
+        if (!(gba->cycles & 511))
+            audio_tick(gba);
     }
 }
 
