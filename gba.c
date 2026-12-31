@@ -1,5 +1,6 @@
 #include "internal.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,6 +26,15 @@ void gba_reset(Gba *gba)
     gba->cpu.cpsr = 0x1f; /* ARM System mode. */
     gba->cpu.r[13] = 0x03007f00;
     gba->cpu.r[15] = ROM_BASE;
+    if (gba->has_bios) {
+        gba->cpu.cpsr = 0xd3;
+        gba->cpu.r[13] = gba->cpu.r[15] = 0;
+    } else {
+        gba->cpu.bank[2][5] = 0x03007fa0;
+        gba->cpu.bank[3][5] = 0x03007fe0;
+    }
+    gba->executing = gba->cpu.r[15];
+    gba->bios_latch = 0;
     gba->fault = (GbaFault){0};
     memset(gba->ewram, 0, sizeof(gba->ewram));
     memset(gba->iwram, 0, sizeof(gba->iwram));
@@ -34,6 +44,11 @@ void gba_reset(Gba *gba)
     memset(gba->oam, 0, sizeof(gba->oam));
     gba->pressed = 0;
     gba->line = gba->cycle = 0;
+    gba->cycles = gba->frames = 0;
+    gba->halted = gba->key_match = gba->fetch_sequential = gba->hle_irq = false;
+    gba->wait_irq = 0;
+    memset(gba->timers, 0, sizeof(gba->timers));
+    memset(gba->dma, 0, sizeof(gba->dma));
     for (size_t i = 0; i < GBA_WIDTH * GBA_HEIGHT; ++i)
         gba->pixels[i] = 0xff000000u;
 }
@@ -41,16 +56,19 @@ void gba_reset(Gba *gba)
 void gba_set_buttons(Gba *gba, uint16_t pressed)
 {
     gba->pressed = pressed & 0x3ff;
+    keypad_check(gba);
 }
 
 bool gba_run_frame(Gba *gba)
 {
     if (gba->fault.kind != GBA_FAULT_NONE)
         return false;
+    uint64_t frame = gba->frames;
     do {
-        if (!cpu_step(gba))
+        scheduler_step(gba);
+        if (gba->fault.kind != GBA_FAULT_NONE)
             return false;
-    } while (!display_tick(gba));
+    } while (gba->frames == frame);
     return true;
 }
 
@@ -62,4 +80,20 @@ const GbaFault *gba_fault(const Gba *gba)
 const uint32_t *gba_framebuffer(const Gba *gba)
 {
     return gba->pixels;
+}
+
+bool gba_load_bios(Gba *gba, const char *path)
+{
+    uint8_t data[sizeof(gba->bios)];
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return false;
+    bool ok = fread(data, 1, sizeof(data), file) == sizeof(data) &&
+              fgetc(file) == EOF && !ferror(file);
+    if (fclose(file) != 0 || !ok)
+        return false;
+    memcpy(gba->bios, data, sizeof(data));
+    gba->has_bios = true;
+    gba_reset(gba);
+    return true;
 }

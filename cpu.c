@@ -125,8 +125,10 @@ static uint32_t reg(const Cpu *cpu, unsigned index, uint32_t visible_pc)
 
 static void set_reg(Cpu *cpu, unsigned index, uint32_t value)
 {
-    if (index == 15)
+    if (index == 15) {
         value &= cpu->cpsr & T ? ~1u : ~3u;
+        cpu->branched = true;
+    }
     cpu->r[index] = value;
 }
 
@@ -136,9 +138,137 @@ static void exchange(Cpu *cpu, uint32_t target)
     set_reg(cpu, 15, target);
 }
 
+static unsigned bank_index(unsigned mode)
+{
+    switch (mode & 31) {
+    case 0x11: return 1;
+    case 0x12: return 2;
+    case 0x13: return 3;
+    case 0x17: return 4;
+    case 0x1b: return 5;
+    default: return 0;
+    }
+}
+
+static void set_cpsr(Cpu *cpu, uint32_t value)
+{
+    unsigned old = bank_index(cpu->cpsr), new = bank_index(value);
+    if (old != new) {
+        for (unsigned i = 0; i < 7; ++i) {
+            unsigned from = i < 5 && old != 1 ? 0 : old;
+            unsigned to = i < 5 && new != 1 ? 0 : new;
+            cpu->bank[from][i] = cpu->r[8 + i];
+            cpu->r[8 + i] = cpu->bank[to][i];
+        }
+    }
+    cpu->cpsr = value;
+}
+
+void cpu_exception(Cpu *cpu, unsigned mode, uint32_t vector, uint32_t link)
+{
+    uint32_t old = cpu->cpsr;
+    set_cpsr(cpu, (old & ~0x3fu) | mode | 0x80 | (mode == 0x11 ? 0x40 : 0));
+    cpu->spsr[bank_index(mode)] = old;
+    cpu->r[14] = link;
+    set_reg(cpu, 15, vector);
+}
+
+static bool software_interrupt(Gba *gba, unsigned call)
+{
+    if (gba->has_bios) {
+        cpu_exception(&gba->cpu, 0x13, 8, gba->cpu.r[15]);
+        return true;
+    }
+    return bios_hle(gba, call);
+}
+
+static bool block(Gba *gba, unsigned rn, unsigned list, bool load,
+                  bool pre, bool up, bool writeback, bool user, uint32_t pc)
+{
+    Cpu *cpu = &gba->cpu;
+    unsigned count = 0, first = 0;
+    for (unsigned i = 0; i < 16; ++i)
+        count += (list >> i) & 1;
+    if (!count) {
+        count = 16;
+        list = 0x8000;
+    }
+    while (!(list & (1u << first)))
+        ++first;
+    uint32_t base = reg(cpu, rn, pc), end = up ? base + 4 * count : base - 4 * count;
+    uint32_t address = (up ? base + (pre ? 4 : 0) : end + (pre ? 0 : 4)) & ~3u;
+    unsigned bank = bank_index(cpu->cpsr);
+    bool restore = user && load && (list & 0x8000) && bank;
+    for (unsigned i = first; i < 16; ++i) {
+        if (!(list & (1u << i)))
+            continue;
+        uint32_t *slot = user && !restore && i >= 8 && i < 15 &&
+                         (bank == 1 || (bank && i >= 13)) ?
+                         &cpu->bank[0][i - 8] : &cpu->r[i];
+        gba->step_cycles += bus_cycles(gba, address, 4, i != first);
+        gba->fetch_sequential = false;
+        uint32_t value;
+        if (load) {
+            if (!bus_read(gba, address, 4, &value))
+                goto fault;
+            if (i == 15) {
+                if (restore)
+                    set_cpsr(cpu, cpu->spsr[bank]);
+                set_reg(cpu, 15, value);
+            } else {
+                *slot = value;
+            }
+        } else {
+            value = i == 15 ? pc + 4 : *slot;
+            if (writeback && i == rn && i != first)
+                value = end;
+            if (!bus_write(gba, address, 4, value))
+                goto fault;
+        }
+        address += 4;
+    }
+    if (writeback && !(load && (list & (1u << rn)))) {
+        if (restore && rn >= 13 && rn < 15 && bank != bank_index(cpu->cpsr))
+            cpu->bank[bank][rn - 8] = end;
+        else
+            cpu->r[rn] = end;
+    }
+    gba->step_cycles += load;
+    return true;
+
+fault:
+    gba->fault.kind = GBA_FAULT_DATA;
+    gba->fault.data_address = address;
+    return false;
+}
+
+static void multiply(Cpu *cpu, uint32_t ins, bool wide)
+{
+    unsigned hi = (ins >> 16) & 15, lo = (ins >> 12) & 15;
+    uint32_t a = cpu->r[ins & 15], b = cpu->r[(ins >> 8) & 15];
+    bool accumulate = ins & 0x200000, flags = ins & 0x100000;
+    if (wide) {
+        uint64_t result = ins & 0x400000 ?
+            (uint64_t)((int64_t)(int32_t)a * (int32_t)b) : (uint64_t)a * b;
+        if (accumulate)
+            result += ((uint64_t)cpu->r[hi] << 32) | cpu->r[lo];
+        cpu->r[hi] = (uint32_t)(result >> 32);
+        cpu->r[lo] = (uint32_t)result;
+        if (flags)
+            cpu->cpsr = (cpu->cpsr & ~(N | Z)) | (cpu->r[hi] & N) |
+                        (!result ? Z : 0);
+    } else {
+        cpu->r[hi] = a * b + (accumulate ? cpu->r[lo] : 0);
+        if (flags)
+            nz(cpu, cpu->r[hi]);
+    }
+}
+
 static bool memory(Gba *gba, unsigned rd, uint32_t pc, uint32_t address,
                    unsigned width, bool load, bool signed_load)
 {
+    gba->step_cycles += bus_cycles(gba, address, width, false) + (load ? 1 : 0);
+    gba->fetch_sequential = false;
     uint32_t aligned = address & ~(width - 1);
     uint32_t value;
     if (load) {
@@ -224,6 +354,61 @@ static bool arm(Gba *gba, uint32_t ins, uint32_t pc)
         set_reg(cpu, 15, pc + sign_extend(ins & 0xffffff, 24) * 4);
         return true;
     }
+    if ((ins & 0x0f000000) == 0x0f000000)
+        return software_interrupt(gba, (ins >> 16) & 255);
+    if ((ins & 0x0e000000) == 0x08000000)
+        return block(gba, (ins >> 16) & 15, ins & 0xffff, ins & 0x100000,
+                     ins & 0x1000000, ins & 0x800000, ins & 0x200000,
+                     ins & 0x400000, pc);
+    if ((ins & 0x0fbf0fff) == 0x010f0000) {
+        unsigned bank = bank_index(cpu->cpsr);
+        set_reg(cpu, (ins >> 12) & 15,
+                ins & 0x400000 && bank ? cpu->spsr[bank] : cpu->cpsr);
+        return true;
+    }
+    if ((ins & 0x0db0f000) == 0x0120f000 &&
+        ((ins & 0x2000000) || !(ins & 0xff0))) {
+        uint32_t mask = (ins & 0x80000 ? N | Z | C | V : 0) |
+                        (ins & 0x10000 ? 0xff : 0);
+        uint32_t value = ins & 0x2000000 ? ror(ins & 255, ((ins >> 8) & 15) * 2)
+                                         : reg(cpu, ins & 15, pc);
+        unsigned bank = bank_index(cpu->cpsr);
+        if (ins & 0x400000) {
+            if (bank)
+                cpu->spsr[bank] = (cpu->spsr[bank] & ~mask) | (value & mask);
+        } else {
+            mask &= (cpu->cpsr & 31) == 0x10 ? 0xf0000000u : ~T;
+            set_cpsr(cpu, (cpu->cpsr & ~mask) | (value & mask));
+        }
+        return true;
+    }
+    if ((ins & 0x0fc000f0) == 0x00000090 || (ins & 0x0f8000f0) == 0x00800090) {
+        uint32_t multiplier = cpu->r[(ins >> 8) & 15];
+        unsigned cycles = 1;
+        bool signed_product = !(ins & 0x800000) || (ins & 0x400000);
+        while (cycles < 4) {
+            uint32_t upper = multiplier >> (8 * cycles);
+            if (!upper || (signed_product && upper == (UINT32_MAX >> (8 * cycles))))
+                break;
+            ++cycles;
+        }
+        gba->step_cycles += cycles + !!(ins & 0x800000) + !!(ins & 0x200000);
+        multiply(cpu, ins, ins & 0x800000);
+        return true;
+    }
+    if ((ins & 0x0fb00ff0) == 0x01000090) {
+        unsigned rn = (ins >> 16) & 15, rd = (ins >> 12) & 15, rm = ins & 15;
+        uint32_t source = reg(cpu, rm, pc), address = reg(cpu, rn, pc);
+        unsigned width = ins & 0x400000 ? 1 : 4;
+        if (!memory(gba, rd, pc, address, width, true, false))
+            return false;
+        if (!bus_write(gba, address & ~(width - 1), width, source)) {
+            gba->fault.kind = GBA_FAULT_DATA;
+            gba->fault.data_address = address;
+            return false;
+        }
+        return true;
+    }
     if ((ins & 0x0c000000) == 0x04000000)
         return arm_transfer(gba, ins, pc, false);
     if ((ins & 0x0e000090) == 0x00000090)
@@ -235,7 +420,7 @@ static bool arm(Gba *gba, uint32_t ins, uint32_t pc)
     unsigned rn = (ins >> 16) & 15;
     bool flags = ins & (1u << 20);
     bool test = op >= 8 && op <= 11;
-    if ((test && (!flags || rd != 0)) || (!test && flags && rd == 15))
+    if (test && (!flags || rd != 0))
         return false;
     bool carry = cpu->cpsr & C;
     uint32_t operand, a = reg(cpu, rn, pc);
@@ -249,13 +434,19 @@ static bool arm(Gba *gba, uint32_t ins, uint32_t pc)
         unsigned rs = (ins >> 8) & 15;
         if (by_register && rs == 15)
             return false;
-        if (by_register)
+        if (by_register) {
+            ++gba->step_cycles;
             a = reg(cpu, rn, pc + 4);
+        }
         unsigned amount = by_register ? cpu->r[rs] & 255 : (ins >> 7) & 31;
         operand = shift(reg(cpu, ins & 15, pc + (by_register ? 4 : 0)),
                         (ins >> 5) & 3, amount, !by_register, &carry);
     }
-    uint32_t result = alu(cpu, op, a, operand, carry, flags);
+    unsigned bank = bank_index(cpu->cpsr);
+    bool restore = !test && flags && rd == 15 && bank;
+    uint32_t result = alu(cpu, op, a, operand, carry, flags && !restore);
+    if (restore)
+        set_cpsr(cpu, cpu->spsr[bank]);
     if (!test)
         set_reg(cpu, rd, result);
     return true;
@@ -337,9 +528,18 @@ static bool thumb(Gba *gba, unsigned ins, uint32_t pc)
     } else if ((ins & 0xff00) == 0xb000) {
         unsigned amount = (ins & 127) * 4;
         cpu->r[13] += ins & 128 ? 0u - amount : amount;
+    } else if ((ins & 0xf600) == 0xb400) {
+        bool load = ins & 0x800;
+        unsigned list = (ins & 255) | (ins & 0x100 ? 1u << (load ? 15 : 14) : 0);
+        return block(gba, 13, list, load, !load, load, true, false, pc);
+    } else if ((ins & 0xf000) == 0xc000) {
+        return block(gba, (ins >> 8) & 7, ins & 255, ins & 0x800,
+                     false, true, true, false, pc);
     } else if ((ins & 0xf000) == 0xd000) {
         unsigned cond = (ins >> 8) & 15;
-        if (cond >= 14)
+        if (cond == 15)
+            return software_interrupt(gba, ins & 255);
+        if (cond == 14)
             return false;
         if (condition(cpu, cond))
             set_reg(cpu, 15, pc + sign_extend(ins & 255, 8) * 2);
@@ -362,14 +562,49 @@ bool cpu_step(Gba *gba)
     bool is_thumb = cpu->cpsr & T;
     uint32_t address = cpu->r[15], opcode;
     unsigned width = is_thumb ? 2 : 4;
+    if (gba->hle_irq && address == 0x00003ff0) {
+        for (unsigned i = 0; i < 4; ++i)
+            cpu->r[i] = gba->irq_saved[i];
+        cpu->r[12] = gba->irq_saved[4];
+        set_cpsr(cpu, cpu->spsr[2]);
+        set_reg(cpu, 15, gba->irq_saved[5]);
+        gba->hle_irq = false;
+        gba->step_cycles = 3;
+        gba->fetch_sequential = false;
+        return true;
+    }
+    gba->step_cycles = bus_cycles(gba, address, width, gba->fetch_sequential);
+    gba->fetch_sequential = true;
+    gba->executing = address;
+    cpu->branched = false;
     if (!bus_fetch(gba, address, width, &opcode)) {
+        if (gba->has_bios) {
+            cpu_exception(cpu, 0x17, 0x0c, address + 4);
+            return true;
+        }
         gba->fault = (GbaFault){.kind = GBA_FAULT_FETCH, .address = address,
                                 .thumb = is_thumb};
         return false;
     }
+    if (gba->has_bios && address < sizeof(gba->bios))
+        bus_read(gba, address & ~3u, 4, &gba->bios_latch);
     cpu->r[15] += width;
-    if (is_thumb ? thumb(gba, opcode, address + 4) : arm(gba, opcode, address + 8))
+    if (is_thumb ? thumb(gba, opcode, address + 4) : arm(gba, opcode, address + 8)) {
+        if (cpu->branched) {
+            unsigned target_width = cpu->cpsr & T ? 2 : 4;
+            gba->step_cycles += bus_cycles(gba, cpu->r[15], target_width, false) +
+                bus_cycles(gba, cpu->r[15] + target_width, target_width, true);
+            gba->fetch_sequential = true;
+        }
         return true;
+    }
+    if (gba->has_bios && gba->fault.kind != GBA_FAULT_SWI) {
+        bool data = gba->fault.kind == GBA_FAULT_DATA;
+        cpu_exception(cpu, data ? 0x17 : 0x1b, data ? 0x10 : 4,
+                      address + (data ? 8 : width));
+        gba->fault = (GbaFault){0};
+        return true;
+    }
     gba->fault.address = address;
     gba->fault.opcode = opcode;
     gba->fault.thumb = is_thumb;
@@ -377,4 +612,28 @@ bool cpu_step(Gba *gba)
     if (gba->fault.kind == GBA_FAULT_NONE)
         gba->fault.kind = GBA_FAULT_OPCODE;
     return false;
+}
+
+bool cpu_irq(Gba *gba)
+{
+    Cpu *cpu = &gba->cpu;
+    uint32_t next = cpu->r[15], handler = 0;
+    if (!gba->has_bios) {
+        bus_read(gba, 0x03007ffc, 4, &handler);
+        if (!handler || gba->hle_irq)
+            return false;
+        for (unsigned i = 0; i < 4; ++i)
+            gba->irq_saved[i] = cpu->r[i];
+        gba->irq_saved[4] = cpu->r[12];
+        gba->irq_saved[5] = next;
+    }
+    cpu_exception(cpu, 0x12, 0x18, next + 4);
+    if (!gba->has_bios) {
+        gba->hle_irq = true;
+        cpu->r[0] = 0x04000000;
+        cpu->r[14] = 0x3ff0;
+        exchange(cpu, handler);
+    }
+    gba->fetch_sequential = false;
+    return true;
 }

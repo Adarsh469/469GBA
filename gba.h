@@ -14,7 +14,7 @@ enum {
 
 typedef struct Gba Gba;
 typedef enum {
-    GBA_FAULT_NONE, GBA_FAULT_FETCH, GBA_FAULT_OPCODE, GBA_FAULT_DATA
+    GBA_FAULT_NONE, GBA_FAULT_FETCH, GBA_FAULT_OPCODE, GBA_FAULT_DATA, GBA_FAULT_SWI
 } GbaFaultKind;
 typedef struct {
     GbaFaultKind kind;
@@ -27,6 +27,7 @@ void gba_destroy(Gba *gba);
 /* A successful load copies the cartridge and resets the machine. */
 bool gba_load_rom(Gba *gba, const void *data, size_t size);
 bool gba_load_file(Gba *gba, const char *path);
+bool gba_load_bios(Gba *gba, const char *path);
 void gba_reset(Gba *gba);
 void gba_set_buttons(Gba *gba, uint16_t pressed);
 bool gba_run_frame(Gba *gba);

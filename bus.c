@@ -22,11 +22,21 @@ static bool read_byte(const Gba *gba, uint32_t address, uint8_t *out)
 {
     unsigned offset = address & 0xffffff;
     switch (address >> 24) {
+    case 0:
+        if (!gba->has_bios || offset >= sizeof(gba->bios))
+            return false;
+        *out = gba->executing < sizeof(gba->bios) ? gba->bios[offset] :
+               (uint8_t)(gba->bios_latch >> (8 * (offset & 3)));
+        return true;
     case 2: *out = gba->ewram[offset & 0x3ffff]; return true;
     case 3: *out = gba->iwram[offset & 0x7fff]; return true;
     case 4:
         if (offset >= sizeof(gba->io))
             return false;
+        if (offset >= 0x100 && offset < 0x110 && !(offset & 2)) {
+            *out = (uint8_t)(gba->timers[(offset - 0x100) / 4].counter >> (8 * (offset & 1)));
+            return true;
+        }
         switch (offset) {
         case 4: *out = (uint8_t)display_status(gba); return true;
         case 6: *out = (uint8_t)gba->line; return true;
@@ -70,6 +80,16 @@ static void write_byte(Gba *gba, uint32_t address, uint8_t value)
     case 2: gba->ewram[offset & 0x3ffff] = value; break;
     case 3: gba->iwram[offset & 0x7fff] = value; break;
     case 4:
+        if (offset == 0x202 || offset == 0x203) {
+            gba->io[offset] &= (uint8_t)~value;
+            break;
+        }
+        if (offset == 0x301)
+            gba->halted = true;
+        if (offset == 0x208)
+            value &= 1;
+        if (offset == 0x209)
+            value = 0;
         if (offset == 4)
             value &= 0x38;
         if (offset != 6 && offset != 7 && offset != 0x130 && offset != 0x131)
@@ -99,8 +119,16 @@ bool bus_write(Gba *gba, uint32_t address, unsigned width, uint32_t value)
         value &= 0xff;
         value |= value << 8;
     }
+    unsigned offset = address & 0xffffff;
+    unsigned old_control = 0;
+    if (region == 4 && offset >= 0xb0 && offset < 0xe0)
+        old_control = le16(gba->io + 0xba + (offset - 0xb0) / 12 * 12);
+    if (region == 4 && offset >= 0x100 && offset < 0x110)
+        old_control = gba->io[(offset & ~3u) + 2];
     for (unsigned i = 0; i < width; ++i)
         write_byte(gba, address + i, (uint8_t)(value >> (8 * i)));
+    if (region == 4)
+        io_written(gba, offset, width, old_control);
     return true;
 }
 
@@ -108,6 +136,6 @@ bool bus_fetch(const Gba *gba, uint32_t address, unsigned width, uint32_t *value
 {
     unsigned region = address >> 24;
     return !(address & (width - 1)) &&
-           (region == 2 || region == 3 || (region >= 5 && region <= 13)) &&
+           (region == 0 || region == 2 || region == 3 || (region >= 5 && region <= 13)) &&
            bus_read(gba, address, width, value);
 }

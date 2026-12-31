@@ -11,25 +11,67 @@ enum {
 
 typedef struct {
     uint32_t r[16]; /* r15 holds the next fetch address between steps. */
-    uint32_t cpsr;
+    uint32_t cpsr, bank[6][7], spsr[6];
+    bool branched;
 } Cpu;
+
+typedef struct {
+    uint16_t counter;
+    unsigned phase;
+} Timer;
+
+typedef struct {
+    uint32_t src, dst;
+    unsigned remaining;
+    bool pending, sequential;
+} Dma;
 
 struct Gba {
     uint8_t *rom;
     size_t rom_size;
     Cpu cpu;
+    uint8_t bios[0x4000];
+    bool has_bios;
+    uint32_t executing, bios_latch;
     GbaFault fault;
     uint8_t ewram[0x40000], iwram[0x8000], io[0x400];
     uint8_t palette[0x400], vram[0x18000], oam[0x400];
     uint16_t pressed;
     unsigned line, cycle;
+    uint64_t cycles, frames;
+    unsigned step_cycles;
+    Timer timers[4];
+    Dma dma[4];
+    bool halted, key_match, fetch_sequential, hle_irq;
+    uint16_t wait_irq;
+    uint32_t irq_saved[6];
     uint32_t pixels[GBA_WIDTH * GBA_HEIGHT];
 };
 
+bool cpu_irq(Gba *gba);
+void cpu_exception(Cpu *cpu, unsigned mode, uint32_t vector, uint32_t link);
+bool bios_hle(Gba *gba, unsigned call);
 bool cpu_step(Gba *gba);
 bool bus_read(const Gba *gba, uint32_t address, unsigned width, uint32_t *value);
 bool bus_write(Gba *gba, uint32_t address, unsigned width, uint32_t value);
 bool bus_fetch(const Gba *gba, uint32_t address, unsigned width, uint32_t *value);
+static inline unsigned le16(const uint8_t *p)
+{
+    return p[0] | ((unsigned)p[1] << 8);
+}
+
+static inline uint32_t le32(const uint8_t *p)
+{
+    return le16(p) | ((uint32_t)le16(p + 2) << 16);
+}
+
+void irq_raise(Gba *gba, unsigned mask);
+void keypad_check(Gba *gba);
+void dma_request(Gba *gba, unsigned timing);
+void dma_fifo(Gba *gba, unsigned fifo);
+void io_written(Gba *gba, unsigned offset, unsigned width, unsigned old_control);
+unsigned bus_cycles(const Gba *gba, uint32_t address, unsigned width, bool sequential);
+void scheduler_step(Gba *gba);
 bool display_tick(Gba *gba);
 uint16_t display_status(const Gba *gba);
 

@@ -1,0 +1,189 @@
+#include "internal.h"
+
+void irq_raise(Gba *gba, unsigned mask)
+{
+    gba->io[0x202] |= (uint8_t)mask;
+    gba->io[0x203] |= (uint8_t)(mask >> 8);
+}
+
+void keypad_check(Gba *gba)
+{
+    unsigned control = le16(gba->io + 0x132), mask = control & 0x3ff;
+    unsigned pressed = gba->pressed & mask;
+    bool match = mask && (control & 0x8000 ? pressed == mask : pressed != 0);
+    if (match && !gba->key_match && (control & 0x4000))
+        irq_raise(gba, 0x1000);
+    gba->key_match = match;
+}
+
+unsigned bus_cycles(const Gba *gba, uint32_t address, unsigned width, bool sequential)
+{
+    static const unsigned first[] = {4, 3, 2, 8};
+    unsigned region = address >> 24, wait = le16(gba->io + 0x204);
+    if (region >= 8 && region <= 13) {
+        unsigned bank = (region - 8) / 2;
+        unsigned next = wait & (1u << (4 + 3 * bank)) ? 1 : 2u << bank;
+        unsigned initial = first[(wait >> (2 + 3 * bank)) & 3];
+        return 1 + (sequential && (address & 0x1ffff) ? next : initial) +
+               (width == 4 ? 1 + next : 0);
+    }
+    if (region == 14 || region == 15)
+        return 1 + first[wait & 3];
+    if (region == 2)
+        return width == 4 ? 6 : 3;
+    return width == 4 && (region == 5 || region == 6) ? 2 : 1;
+}
+
+static unsigned dma_control(const Gba *gba, unsigned channel)
+{
+    return le16(gba->io + 0xba + 12 * channel);
+}
+
+static void schedule_dma(Gba *gba, unsigned channel, bool fifo)
+{
+    Dma *dma = &gba->dma[channel];
+    if (dma->pending)
+        return;
+    unsigned mask = channel == 3 ? 0xffff : 0x3fff;
+    unsigned count = le16(gba->io + 0xb8 + 12 * channel) & mask;
+    dma->remaining = fifo ? 4 : count ? count : mask + 1;
+    dma->pending = true;
+    dma->sequential = false;
+}
+
+void dma_request(Gba *gba, unsigned timing)
+{
+    for (unsigned channel = 0; channel < 4; ++channel)
+        if ((dma_control(gba, channel) & 0xb000) == (0x8000 | timing << 12))
+            schedule_dma(gba, channel, false);
+}
+
+void dma_fifo(Gba *gba, unsigned fifo)
+{
+    for (unsigned channel = 1; channel <= 2; ++channel)
+        if ((dma_control(gba, channel) & 0xb000) == 0xb000 &&
+            gba->dma[channel].dst == 0x040000a0 + 4 * fifo)
+            schedule_dma(gba, channel, true);
+}
+
+void io_written(Gba *gba, unsigned offset, unsigned width, unsigned old_control)
+{
+    if (offset >= 0xb0 && offset < 0xe0) {
+        unsigned channel = (offset - 0xb0) / 12, control = dma_control(gba, channel);
+        Dma *dma = &gba->dma[channel];
+        if (!(control & 0x8000)) {
+            dma->pending = false;
+        } else if (!(old_control & 0x8000)) {
+            unsigned base = 0xb0 + 12 * channel;
+            dma->src = le32(gba->io + base) & (channel ? 0x0fffffff : 0x07ffffff);
+            dma->dst = le32(gba->io + base + 4) & (channel == 3 ? 0x0fffffff : 0x07ffffff);
+            if (!(control & 0x3000))
+                schedule_dma(gba, channel, false);
+        }
+    }
+    if (offset >= 0x100 && offset < 0x110) {
+        unsigned base = offset & ~3u;
+        if ((gba->io[base + 2] & 0x80) && !(old_control & 0x80))
+            gba->timers[(base - 0x100) / 4] = (Timer){.counter = (uint16_t)le16(gba->io + base)};
+    }
+    if (offset < 0x134 && offset + width > 0x132) {
+        gba->key_match = false;
+        keypad_check(gba);
+    }
+}
+
+static void tick_timers(Gba *gba)
+{
+    static const unsigned divisor[] = {1, 64, 256, 1024};
+    bool carry = false;
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned base = 0x100 + 4 * i, control = gba->io[base + 2];
+        Timer *timer = &gba->timers[i];
+        bool increment = false;
+        if (control & 0x80) {
+            if (i && (control & 4))
+                increment = carry;
+            else if (++timer->phase >= divisor[control & 3]) {
+                timer->phase = 0;
+                increment = true;
+            }
+        }
+        carry = increment && ++timer->counter == 0;
+        if (carry) {
+            timer->counter = (uint16_t)le16(gba->io + base);
+            if (control & 0x40)
+                irq_raise(gba, 8u << i);
+        }
+    }
+}
+
+static void advance(Gba *gba, unsigned cycles)
+{
+    while (cycles--) {
+        ++gba->cycles;
+        tick_timers(gba);
+        gba->frames += display_tick(gba);
+    }
+}
+
+static void transfer(Gba *gba, unsigned channel)
+{
+    Dma *dma = &gba->dma[channel];
+    unsigned control = dma_control(gba, channel), timing = (control >> 12) & 3;
+    bool fifo = timing == 3 && (channel == 1 || channel == 2);
+    unsigned width = fifo || (control & 0x400) ? 4 : 2;
+    unsigned src_mode = (control >> 7) & 3, dst_mode = (control >> 5) & 3;
+    uint32_t src = dma->src & ~(width - 1), dst = dma->dst & ~(width - 1), value = 0;
+    unsigned cycles = bus_cycles(gba, src, width, dma->sequential) +
+                      bus_cycles(gba, dst, width, dma->sequential) +
+                      (dma->sequential ? 0 : 2);
+    bus_read(gba, src, width, &value);
+    bus_write(gba, dst, width, value);
+    dma->sequential = true;
+    if (src_mode < 2)
+        dma->src += src_mode ? 0u - width : width;
+    if (!fifo && dst_mode != 2)
+        dma->dst += dst_mode == 1 ? 0u - width : width;
+    if (!--dma->remaining) {
+        dma->pending = false;
+        if (control & 0x4000)
+            irq_raise(gba, 0x100u << channel);
+        if (!timing || !(control & 0x200))
+            gba->io[0xbb + 12 * channel] &= 0x7f;
+        else if (dst_mode == 3)
+            dma->dst = le32(gba->io + 0xb4 + 12 * channel) & (channel == 3 ? 0x0fffffff : 0x07ffffff);
+    }
+    gba->fetch_sequential = false;
+    advance(gba, cycles);
+}
+
+void scheduler_step(Gba *gba)
+{
+    for (unsigned channel = 0; channel < 4; ++channel) {
+        if (gba->dma[channel].pending) {
+            transfer(gba, channel);
+            return;
+        }
+    }
+    unsigned pending = le16(gba->io + 0x200) & le16(gba->io + 0x202);
+    if (gba->wait_irq && !gba->hle_irq) {
+        unsigned flags = le16(gba->iwram + 0x7ff8);
+        if (flags & gba->wait_irq) {
+            bus_write(gba, 0x03007ff8, 2, flags & ~gba->wait_irq);
+            gba->wait_irq = 0;
+            gba->halted = false;
+        } else {
+            gba->halted = true;
+        }
+    }
+    if (pending && !gba->wait_irq)
+        gba->halted = false;
+    if (pending && (gba->io[0x208] & 1) && !(gba->cpu.cpsr & 0x80) && cpu_irq(gba)) {
+        gba->halted = false;
+        advance(gba, 3);
+    } else if (gba->halted) {
+        advance(gba, 1);
+    } else if (cpu_step(gba)) {
+        advance(gba, gba->step_cycles);
+    }
+}

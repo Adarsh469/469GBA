@@ -107,7 +107,7 @@ static void faults_and_cartridge(Gba *gba)
     program(gba, swi, 1);
     CHECK(!gba_run_frame(gba));
     const GbaFault *fault = gba_fault(gba);
-    CHECK(fault->kind == GBA_FAULT_OPCODE && fault->address == ROM_BASE);
+    CHECK(fault->kind == GBA_FAULT_SWI && fault->address == ROM_BASE);
     CHECK(fault->has_opcode && fault->opcode == swi[0] && !fault->thumb);
     CHECK(!gba_run_frame(gba) && fault->address == ROM_BASE);
 
@@ -115,7 +115,7 @@ static void faults_and_cartridge(Gba *gba)
     program(gba, conditional, 3);
     gba->cpu.r[0] = ROM_BASE + 9;
     CHECK(!gba_run_frame(gba));
-    CHECK(fault->kind == GBA_FAULT_OPCODE && fault->thumb && fault->has_opcode);
+    CHECK(fault->kind == GBA_FAULT_SWI && fault->thumb && fault->has_opcode);
     CHECK(fault->address == ROM_BASE + 8 && fault->opcode == 0xdf00);
     gba_reset(gba);
     CHECK(fault->kind == GBA_FAULT_NONE);

@@ -2,7 +2,7 @@ CC ?= cc
 PYTHON ?= python3
 CFLAGS ?= -O2
 WARNINGS = -std=c11 -Wall -Wextra -Wpedantic -Werror
-CORE = gba.c cpu.c bus.c display.c cartridge.c
+CORE = timing.c bios.c gba.c cpu.c bus.c display.c cartridge.c
 HEADERS = gba.h internal.h
 
 .PHONY: all test demo-rom clean
