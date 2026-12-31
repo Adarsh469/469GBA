@@ -22,7 +22,8 @@ run. `--headless --frames N` runs unpaced and initializes neither SDL video nor
 SDL audio. `--stats` reports host frame rate, mean and p95 frame work, missed
 pacing deadlines, and `audio queue-empty events`. The last metric counts
 desktop frame polls that find SDL's playing queue empty. It is a lower bound
-on starvation because polling can miss gaps between frames. Headless rate
+on starvation because polling can miss gaps between frames. The metric is
+unavailable in headless sessions or when SDL audio could not be monitored. Headless rate
 measures throughput.
 
 | Keyboard | GBA |

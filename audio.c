@@ -181,7 +181,11 @@ void audio_tick(Gba *gba)
             int biased = out[side] + bias;
             if (biased > 1023) biased = 1023;
             if (biased < 0) biased = 0;
-            out[side] = biased - 512;
+            /* PWM clips around the bias. Remove that idle level for host PCM. */
+            int centered = biased - bias;
+            if (centered > 511) centered = 511;
+            if (centered < -512) centered = -512;
+            out[side] = centered;
         }
     }
     if (audio->count == 4096) {

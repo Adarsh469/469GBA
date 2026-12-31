@@ -51,7 +51,7 @@ static bool run_frame(Gba *gba)
 typedef struct {
     double *work, sum, elapsed;
     size_t count, capacity, missed, queue_empty_events;
-    bool enabled, incomplete;
+    bool enabled, incomplete, audio_monitored;
 } Stats;
 
 static void record_work(Stats *stats, double ms)
@@ -89,10 +89,14 @@ static void print_stats(Stats *stats)
     qsort(stats->work, stats->count, sizeof(*stats->work), compare_work);
     size_t p95 = stats->count - stats->count / 20 - 1;
     printf("%zu frames, %.3f Hz, work mean %.3f ms, p95 %.3f ms, "
-           "%zu missed deadlines, %zu audio queue-empty events%s\n",
+           "%zu missed deadlines, ",
            stats->count, stats->elapsed > 0 ? stats->count / stats->elapsed : 0,
-           stats->sum / stats->count, stats->work[p95], stats->missed,
-           stats->queue_empty_events, stats->incomplete ? " (incomplete samples)" : "");
+           stats->sum / stats->count, stats->work[p95], stats->missed);
+    if (stats->audio_monitored)
+        printf("%zu audio queue-empty events", stats->queue_empty_events);
+    else
+        fputs("audio queue-empty events unavailable", stdout);
+    puts(stats->incomplete ? " (incomplete samples)" : "");
 }
 
 static void pace(double *deadline, uint64_t frequency, Stats *stats)
@@ -195,6 +199,7 @@ static bool desktop(Gba *gba, unsigned long limit, Stats *stats)
             size_t count = gba_read_audio(gba, samples, 1024);
             count = playback_samples(samples, count, &audio_phase);
             unsigned queued = SDL_GetQueuedAudioSize(audio);
+            stats->audio_monitored = true;
             if (playing && !queued) {
                 ++stats->queue_empty_events;
                 SDL_PauseAudioDevice(audio, 1);

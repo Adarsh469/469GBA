@@ -1,6 +1,7 @@
 """Exercise the desktop's save lifecycle with original ARM fixture cartridges."""
 import fcntl
 import os
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -64,6 +65,23 @@ def main(executable):
         assert lock_path.stat().st_ino == lock_inode
 
 
+def stats_fixture(executable):
+    with tempfile.TemporaryDirectory() as directory:
+        rom = Path(directory) / "stats.gba"
+        cartridge(rom, 0, 0xEAFFFFFE)
+        command = [executable, "--save-type", "none", "--stats", "--frames", "8", str(rom)]
+        env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
+        headless = subprocess.check_output(command + ["--headless"], env=env, timeout=5)
+        assert b"audio queue-empty events unavailable" in headless, headless
+        desktop = subprocess.check_output(command, env=env, timeout=5)
+        assert re.search(rb"\b\d+ audio queue-empty events", desktop), desktop
+        env["SDL_AUDIODRIVER"] = "no-such-driver"
+        no_audio = subprocess.run(command, env=env, timeout=5, capture_output=True, check=True)
+        assert b"SDL audio unavailable" in no_audio.stderr, no_audio.stderr
+        assert b"audio queue-empty events unavailable" in no_audio.stdout, no_audio.stdout
+
+
 if __name__ == "__main__":
     main(sys.argv[1])
-    print("Desktop save lifecycle tests passed")
+    stats_fixture(sys.argv[1])
+    print("Desktop save lifecycle and stats tests passed")

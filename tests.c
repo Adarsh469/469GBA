@@ -495,6 +495,31 @@ static void display_bus_fixture(Gba *gba)
     CHECK(!(read_at(gba, 0x03000000, 2) & 2) && (read_at(gba, 0x04000004, 2) & 2));
 }
 
+static void vcount_irq_fixture(Gba *gba)
+{
+    gba_reset(gba);
+    gba->halted = true;
+    for (unsigned i = 0; i < LINE_CYCLES; ++i)
+        scheduler_step(gba);
+    CHECK(read_at(gba, 0x04000006, 2) == 1);
+    write_at(gba, 0x04000200, 2, 4);
+    write_at(gba, 0x04000004, 2, 0x0120);
+    CHECK((read_at(gba, 0x04000004, 2) & 4) && read_at(gba, 0x04000202, 2) == 4);
+    CHECK(gba->irq_due > gba->cycles);
+    write_at(gba, 0x04000202, 2, 4);
+    write_at(gba, 0x04000005, 1, 1);
+    CHECK(read_at(gba, 0x04000202, 2) == 0);
+    write_at(gba, 0x04000004, 2, 0x0100);
+    write_at(gba, 0x04000004, 1, 0x20);
+    CHECK(read_at(gba, 0x04000202, 2) == 0);
+    write_at(gba, 0x04000005, 1, 2);
+    CHECK(!(read_at(gba, 0x04000004, 2) & 4));
+    for (unsigned i = 0; i < LINE_CYCLES; ++i)
+        scheduler_step(gba);
+    CHECK(read_at(gba, 0x04000006, 2) == 2);
+    CHECK((read_at(gba, 0x04000004, 2) & 4) && read_at(gba, 0x04000202, 2) == 4);
+}
+
 static void scheduler_fixture(Gba *gba)
 {
     const uint32_t loop[] = {0xeafffffe};
@@ -672,6 +697,28 @@ static void video_fixture(Gba *gba)
     CHECK(pixel(gba, 0, 8) == 0xff0000ff);
 }
 
+static void audio_bias_fixture(Gba *gba)
+{
+    gba_reset(gba);
+    gba->halted = true;
+    write_at(gba, 0x04000084, 1, 128);
+    write_at(gba, 0x040000a0, 4, 0x40404040);
+    write_at(gba, 0x04000100, 4, 0x0080fe01);
+    const unsigned biases[] = {0, 1023, 512};
+    int16_t stereo[2];
+    for (unsigned j = 0; j < sizeof(biases) / sizeof(*biases); ++j) {
+        write_at(gba, 0x04000088, 2, biases[j]);
+        for (unsigned i = 0; i < 512; ++i)
+            scheduler_step(gba);
+        CHECK(gba_read_audio(gba, stereo, 1) == 1 && stereo[0] == 0 && stereo[1] == 0);
+    }
+    write_at(gba, 0x04000082, 2, 0x0204);
+    write_at(gba, 0x04000088, 2, 1020);
+    for (unsigned i = 0; i < 512; ++i)
+        scheduler_step(gba);
+    CHECK(gba_read_audio(gba, stereo, 1) == 1 && stereo[0] == 3 * 64 && stereo[1] == 0);
+}
+
 static void audio_fixture(Gba *gba)
 {
     gba_reset(gba);
@@ -788,9 +835,11 @@ int main(int argc, char **argv)
     synthetic_bios();
     timer_bus_fixture(gba);
     display_bus_fixture(gba);
+    vcount_irq_fixture(gba);
     scheduler_fixture(gba);
     capture_fixture(gba);
     video_fixture(gba);
+    audio_bias_fixture(gba);
     audio_fixture(gba);
     save_fixture();
     integration(gba, argv[1]);

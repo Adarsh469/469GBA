@@ -240,6 +240,8 @@ bool bus_write(Gba *gba, uint32_t address, unsigned width, uint32_t value)
     }
     unsigned offset = address & 0xffffff;
     unsigned old_control = 0;
+    if (region == 4 && offset <= 5 && offset + width > 5)
+        old_control = gba->io[5];
     if (region == 4 && offset >= 0xb0 && offset < 0xe0)
         old_control = le16(gba->io + 0xba + (offset - 0xb0) / 12 * 12);
     if (region == 4 && offset >= 0x100 && offset < 0x110)

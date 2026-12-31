@@ -92,6 +92,9 @@ void dma_fifo(Gba *gba, unsigned fifo)
 
 void io_written(Gba *gba, unsigned offset, unsigned width, unsigned old_control)
 {
+    if (offset <= 5 && offset + width > 5 && old_control != gba->line &&
+        gba->io[5] == gba->line && (gba->io[4] & 0x20))
+        irq_raise(gba, 4);
     if (offset < 0x204 && offset + width > 0x200)
         update_irq_signal(gba);
     if (offset < 0x206 && offset + width > 0x204)
