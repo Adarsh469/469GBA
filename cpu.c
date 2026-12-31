@@ -213,7 +213,7 @@ static unsigned fetch_cycles(Gba *gba, uint32_t address, unsigned width)
     return cycles;
 }
 
-static void data_cycles(Gba *gba, uint32_t address, unsigned width, bool sequential)
+static void data_cycles(Gba *gba, uint32_t address, unsigned width, bool sequential, bool load)
 {
     unsigned cycles = bus_cycles(gba, address, width, sequential);
     if (address >> 24 >= 8) {
@@ -224,8 +224,11 @@ static void data_cycles(Gba *gba, uint32_t address, unsigned width, bool sequent
         if (!(gba->io[0x205] & 0x40))
             gba->fetch_sequential = false;
     }
-    gba->step_cycles += cycles;
+    /* MMIO timer reads sample the counter before the closing clock edge. */
+    bool timer_read = load && timer_counter_address(address);
+    gba->step_cycles += cycles - timer_read;
     cpu_sync(gba);
+    gba->step_cycles += timer_read;
 }
 
 static void internal_cycles(Gba *gba, unsigned cycles)
@@ -257,7 +260,7 @@ static bool block(Gba *gba, unsigned rn, unsigned list, bool load,
         uint32_t *slot = user && !restore && i >= 8 && i < 15 &&
                          (bank == 1 || (bank && i >= 13)) ?
                          &cpu->bank[0][i - 8] : &cpu->r[i];
-        data_cycles(gba, address, 4, i != first);
+        data_cycles(gba, address, 4, i != first, load);
         uint32_t value;
         if (load) {
             if (!bus_read(gba, address, 4, &value))
@@ -330,7 +333,7 @@ static void multiply(Cpu *cpu, uint32_t ins, bool wide)
 static bool memory(Gba *gba, unsigned rd, uint32_t pc, uint32_t address,
                    unsigned width, bool load, bool signed_load)
 {
-    data_cycles(gba, address, width, false);
+    data_cycles(gba, address, width, false, load);
     internal_cycles(gba, load);
     bool backup = address >> 24 == 14 || address >> 24 == 15;
     uint32_t aligned = backup ? address : address & ~(width - 1);
@@ -460,7 +463,7 @@ static bool arm(Gba *gba, uint32_t ins, uint32_t pc)
         unsigned width = ins & 0x400000 ? 1 : 4;
         if (!memory(gba, rd, pc, address, width, true, false))
             return false;
-        data_cycles(gba, address, width, false);
+        data_cycles(gba, address, width, false, false);
         if (!bus_write(gba, address & ~(width - 1), width, source)) {
             gba->fault.kind = GBA_FAULT_DATA;
             gba->fault.data_address = address;

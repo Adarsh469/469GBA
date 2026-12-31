@@ -1,9 +1,22 @@
 #include "internal.h"
 
+/* Allow the peripheral IRQ line to settle before an instruction boundary
+ * can accept it. Exception refill and the BIOS dispatcher are charged separately. */
+enum { IRQ_SIGNAL_CYCLES = 4, IRQ_HLE_ENTRY_CYCLES = 20 };
+
+static void update_irq_signal(Gba *gba)
+{
+    if (!(le16(gba->io + 0x200) & le16(gba->io + 0x202)))
+        gba->irq_due = 0;
+    else if (!gba->irq_due)
+        gba->irq_due = gba->cycles + IRQ_SIGNAL_CYCLES;
+}
+
 void irq_raise(Gba *gba, unsigned mask)
 {
     gba->io[0x202] |= (uint8_t)mask;
     gba->io[0x203] |= (uint8_t)(mask >> 8);
+    update_irq_signal(gba);
 }
 
 void keypad_check(Gba *gba)
@@ -68,6 +81,8 @@ void dma_fifo(Gba *gba, unsigned fifo)
 
 void io_written(Gba *gba, unsigned offset, unsigned width, unsigned old_control)
 {
+    if (offset < 0x204 && offset + width > 0x200)
+        update_irq_signal(gba);
     if (offset < 0x206 && offset + width > 0x204)
         gba->prefetch_cycles = 0;
     if (offset < 0x40 && offset + width > 0x28)
@@ -87,13 +102,22 @@ void io_written(Gba *gba, unsigned offset, unsigned width, unsigned old_control)
     }
     if (offset >= 0x100 && offset < 0x110) {
         unsigned base = offset & ~3u;
-        if ((gba->io[base + 2] & 0x80) && !(old_control & 0x80))
-            gba->timers[(base - 0x100) / 4] = (Timer){.counter = (uint16_t)le16(gba->io + base)};
+        if ((gba->io[base + 2] & 0x80) && !(old_control & 0x80)) {
+            Timer *timer = &gba->timers[(base - 0x100) / 4];
+            timer->counter = (uint16_t)le16(gba->io + base);
+            /* The first divider edge is eligible two clocks after enable. */
+            timer->first_tick = gba->cycles + 2;
+        }
     }
     if (offset < 0x134 && offset + width > 0x132) {
         gba->key_match = false;
         keypad_check(gba);
     }
+}
+
+bool timer_counter_address(uint32_t address)
+{
+    return (address & ~0xdu) == 0x04000100;
 }
 
 static void tick_timers(Gba *gba)
@@ -104,13 +128,11 @@ static void tick_timers(Gba *gba)
         unsigned base = 0x100 + 4 * i, control = gba->io[base + 2];
         Timer *timer = &gba->timers[i];
         bool increment = false;
-        if (control & 0x80) {
+        if ((control & 0x80) && gba->cycles >= timer->first_tick) {
             if (i && (control & 4))
                 increment = carry;
-            else if (++timer->phase >= divisor[control & 3]) {
-                timer->phase = 0;
-                increment = true;
-            }
+            else
+                increment = !(gba->cycles & (divisor[control & 3] - 1));
         }
         carry = increment && ++timer->counter == 0;
         if (carry) {
@@ -143,7 +165,9 @@ static void transfer(Gba *gba, unsigned channel)
     uint32_t src = dma->src & ~(width - 1), dst = dma->dst & ~(width - 1), value = 0;
     if (!dma->sequential)
         advance(gba, 2);
-    advance(gba, bus_cycles(gba, src, width, dma->sequential));
+    unsigned read_cycles = bus_cycles(gba, src, width, dma->sequential);
+    bool timer_read = timer_counter_address(src);
+    advance(gba, read_cycles - timer_read);
     if (!dma->sequential && width == 2 && eeprom_address(gba, dst))
         eeprom_begin(gba, dma->remaining);
     if (src >= 0x02000000 && src < 0x0e000000) {
@@ -152,7 +176,7 @@ static void transfer(Gba *gba, unsigned channel)
     } else {
         value = width == 2 && (dst & 2) ? dma->latch >> 16 : dma->latch;
     }
-    advance(gba, bus_cycles(gba, dst, width, dma->sequential));
+    advance(gba, bus_cycles(gba, dst, width, dma->sequential) + timer_read);
     bus_write(gba, dst, width, value);
     dma->sequential = true;
     if (src_mode < 2)
@@ -201,15 +225,11 @@ void scheduler_step(Gba *gba)
     }
     if (pending && !gba->wait_irq)
         gba->halted = false;
-    bool eligible = pending && (gba->io[0x208] & 1) && !(gba->cpu.cpsr & 0x80);
-    if (!eligible)
-        gba->irq_due = 0;
-    else if (!gba->irq_due)
-        gba->irq_due = gba->cycles + (gba->has_bios ? 0 : 3);
-    if (eligible && gba->cycles >= gba->irq_due && cpu_irq(gba)) {
-        gba->irq_due = 0;
+    bool eligible = gba->irq_due && gba->cycles >= gba->irq_due &&
+                    (gba->io[0x208] & 1) && !(gba->cpu.cpsr & 0x80);
+    if (eligible && cpu_irq(gba)) {
         gba->halted = false;
-        advance(gba, gba->has_bios ? 3 : 24);
+        advance(gba, gba->has_bios ? 3 : IRQ_HLE_ENTRY_CYCLES);
     } else if (gba->halted) {
         advance(gba, 1);
     } else {

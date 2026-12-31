@@ -17,7 +17,7 @@ typedef struct {
 
 typedef struct {
     uint16_t counter;
-    unsigned phase;
+    uint64_t first_tick;
 } Timer;
 
 typedef struct {
@@ -105,6 +105,7 @@ void dma_fifo(Gba *gba, unsigned fifo);
 void io_written(Gba *gba, unsigned offset, unsigned width, unsigned old_control);
 unsigned bus_cycles(const Gba *gba, uint32_t address, unsigned width, bool sequential);
 void cpu_sync(Gba *gba);
+bool timer_counter_address(uint32_t address);
 void cpu_prefetch(Gba *gba, unsigned idle);
 void scheduler_step(Gba *gba);
 size_t save_size(GbaSaveType type);

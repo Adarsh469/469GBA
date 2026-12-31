@@ -399,7 +399,13 @@ static void synthetic_bios(void)
     write_at(gba, 0x04000200, 2, 1);
     write_at(gba, 0x04000208, 2, 1);
     irq_raise(gba, 1);
+    gba->wait_irq = 1;
+    for (unsigned i = 0; i < 4; ++i) {
+        scheduler_step(gba);
+        CHECK(gba->cpu.r[15] == ROM_BASE + 14);
+    }
     scheduler_step(gba);
+    gba->wait_irq = 0;
     CHECK(gba->cpu.r[15] == 0x18 && gba->cpu.r[14] == ROM_BASE + 18);
     CHECK(gba->cpu.spsr[2] == 0x3f && (gba->cpu.cpsr & 31) == 0x12);
     write_at(gba, 0x04000202, 2, 1);
@@ -414,6 +420,33 @@ static void synthetic_bios(void)
     CHECK((gba->cpu.cpsr & 0xff) == 0xd1 && gba->cpu.spsr[1] == 0x3f);
     CHECK(cpu_step(gba) && gba->cpu.r[15] == ROM_BASE + 14 && gba->cpu.cpsr == 0x3f);
     gba_destroy(gba);
+}
+
+static void timer_bus_fixture(Gba *gba)
+{
+    gba_reset(gba);
+    gba->halted = true;
+    for (unsigned i = 0; i < 11; ++i)
+        scheduler_step(gba);
+    write_at(gba, 0x04000100, 4, 0x00811234);
+    while (gba->cycles < 63)
+        scheduler_step(gba);
+    CHECK(read_at(gba, 0x04000100, 2) == 0x1234);
+    scheduler_step(gba);
+    CHECK(read_at(gba, 0x04000100, 2) == 0x1235);
+    write_at(gba, 0x04000102, 2, 0);
+    write_at(gba, 0x04000100, 2, 0x5678);
+    CHECK(read_at(gba, 0x04000100, 2) == 0x1235);
+    write_at(gba, 0x04000102, 2, 0x80);
+    CHECK(read_at(gba, 0x04000100, 2) == 0x5678);
+    write_at(gba, 0x03000000, 2, 0x8808); /* LDRH r0,[r1] */
+    gba->cpu.r[1] = 0x04000100;
+    gba->cpu.r[15] = 0x03000000;
+    gba->cpu.cpsr |= 32;
+    gba->halted = false;
+    scheduler_step(gba);
+    CHECK(gba->cpu.r[0] == 0x5678);
+    CHECK(gba->cycles == 67 && read_at(gba, 0x04000100, 2) == 0x567a);
 }
 
 static void scheduler_fixture(Gba *gba)
@@ -431,7 +464,10 @@ static void scheduler_fixture(Gba *gba)
     scheduler_step(gba);
     CHECK(gba->cycles == 1 && !(read_at(gba, 0x04000202, 2) & 0x10));
     scheduler_step(gba);
-    CHECK(gba->cycles == 2 && (read_at(gba, 0x04000202, 2) & 0x10));
+    CHECK(gba->cycles == 2 && !(read_at(gba, 0x04000202, 2) & 0x10));
+    CHECK(read_at(gba, 0x04000100, 2) == 0xffff);
+    scheduler_step(gba);
+    CHECK(gba->cycles == 3 && (read_at(gba, 0x04000202, 2) & 0x10));
     scheduler_step(gba);
     CHECK(!gba->halted && gba->cycles > 3);
     write_at(gba, 0x04000202, 2, 0x10);
@@ -542,7 +578,7 @@ static void audio_fixture(Gba *gba)
     write_at(gba, 0x04000084, 1, 128);
     write_at(gba, 0x04000082, 2, 0x0200);
     write_at(gba, 0x040000a0, 4, 0x40404040);
-    write_at(gba, 0x04000100, 4, 0x0080fe00);
+    write_at(gba, 0x04000100, 4, 0x0080fe01);
     gba->halted = true;
     for (unsigned i = 0; i < 512; ++i)
         scheduler_step(gba);
@@ -644,6 +680,7 @@ int main(int argc, char **argv)
     cpu_families(gba);
     hle_fixture(gba);
     synthetic_bios();
+    timer_bus_fixture(gba);
     scheduler_fixture(gba);
     video_fixture(gba);
     audio_fixture(gba);
