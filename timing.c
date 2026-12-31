@@ -68,6 +68,10 @@ void dma_fifo(Gba *gba, unsigned fifo)
 
 void io_written(Gba *gba, unsigned offset, unsigned width, unsigned old_control)
 {
+    if (offset < 0x206 && offset + width > 0x204)
+        gba->prefetch_cycles = 0;
+    if (offset < 0x40 && offset + width > 0x28)
+        video_reference_write(gba, offset, width);
     if (offset >= 0xb0 && offset < 0xe0) {
         unsigned channel = (offset - 0xb0) / 12, control = dma_control(gba, channel);
         Dma *dma = &gba->dma[channel];
@@ -137,9 +141,9 @@ static void transfer(Gba *gba, unsigned channel)
     unsigned width = fifo || (control & 0x400) ? 4 : 2;
     unsigned src_mode = (control >> 7) & 3, dst_mode = (control >> 5) & 3;
     uint32_t src = dma->src & ~(width - 1), dst = dma->dst & ~(width - 1), value = 0;
-    unsigned cycles = bus_cycles(gba, src, width, dma->sequential) +
-                      bus_cycles(gba, dst, width, dma->sequential) +
-                      (dma->sequential ? 0 : 2);
+    if (!dma->sequential)
+        advance(gba, 2);
+    advance(gba, bus_cycles(gba, src, width, dma->sequential));
     if (!dma->sequential && width == 2 && eeprom_address(gba, dst))
         eeprom_begin(gba, dma->remaining);
     if (src >= 0x02000000 && src < 0x0e000000) {
@@ -148,6 +152,7 @@ static void transfer(Gba *gba, unsigned channel)
     } else {
         value = width == 2 && (dst & 2) ? dma->latch >> 16 : dma->latch;
     }
+    advance(gba, bus_cycles(gba, dst, width, dma->sequential));
     bus_write(gba, dst, width, value);
     dma->sequential = true;
     if (src_mode < 2)
@@ -164,7 +169,7 @@ static void transfer(Gba *gba, unsigned channel)
             dma->dst = le32(gba->io + 0xb4 + 12 * channel) & (channel == 3 ? 0x0fffffff : 0x07ffffff);
     }
     gba->fetch_sequential = false;
-    advance(gba, cycles);
+    gba->prefetch_cycles = 0;
 }
 
 void cpu_sync(Gba *gba)
@@ -196,9 +201,15 @@ void scheduler_step(Gba *gba)
     }
     if (pending && !gba->wait_irq)
         gba->halted = false;
-    if (pending && (gba->io[0x208] & 1) && !(gba->cpu.cpsr & 0x80) && cpu_irq(gba)) {
+    bool eligible = pending && (gba->io[0x208] & 1) && !(gba->cpu.cpsr & 0x80);
+    if (!eligible)
+        gba->irq_due = 0;
+    else if (!gba->irq_due)
+        gba->irq_due = gba->cycles + (gba->has_bios ? 0 : 3);
+    if (eligible && gba->cycles >= gba->irq_due && cpu_irq(gba)) {
+        gba->irq_due = 0;
         gba->halted = false;
-        advance(gba, 3);
+        advance(gba, gba->has_bios ? 3 : 24);
     } else if (gba->halted) {
         advance(gba, 1);
     } else {

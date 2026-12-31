@@ -310,6 +310,48 @@ static void cpu_families(Gba *gba)
     CHECK(cpu_step(gba) && gba->cpu.r[4] == 17 && gba->cpu.r[5] == 29);
 }
 
+static void hle_fixture(Gba *gba)
+{
+    const uint32_t code[] = {0xef090000, 0xef0a0000, 0xe5912000, 0xe3a00001, 0x12345678};
+    program(gba, code, sizeof(code) / sizeof(*code));
+    gba->cpu.r[0] = 0x4000;
+    CHECK(cpu_step(gba) && gba->cpu.r[0] == 0x2000 && gba->cpu.r[1] == 0xffffc000);
+    gba->cpu.r[0] = 0;
+    gba->cpu.r[1] = UINT32_MAX;
+    CHECK(cpu_step(gba) && gba->cpu.r[0] == 0xc000);
+    gba->cpu.r[1] = 0x10000000;
+    CHECK(cpu_step(gba) && gba->cpu.r[2] == 0x12345678);
+    CHECK(read_at(gba, 0x04000010, 2) == 0x5678);
+    CHECK(read_at(gba, 0x04000012, 2) == 0x1234);
+    write_at(gba, 0x04000008, 2, 0xffff);
+    CHECK(read_at(gba, 0x04000008, 2) == 0xdfff);
+    write_at(gba, 0x040000b8, 2, 0xffff);
+    CHECK(read_at(gba, 0x040000b8, 2) == 0);
+    write_at(gba, 0x04000800, 4, 0x0e000020);
+    CHECK(bus_cycles(gba, 0x02000000, 4, false) == 4);
+    CHECK(read_at(gba, 0x04010800, 4) == 0x0e000020);
+
+    const uint32_t irq_program[] = {0xeafffffe};
+    program(gba, irq_program, 1);
+    write_at(gba, 0x03000000, 4, 0xe1c020b0); /* STRH r2,[r0] */
+    write_at(gba, 0x03000004, 4, 0xe12fff1e); /* BX lr */
+    write_at(gba, 0x03007ffc, 4, 0x03000000);
+    write_at(gba, 0x04000200, 2, 1);
+    write_at(gba, 0x04000208, 2, 1);
+    gba->cpu.r[2] = 7;
+    irq_raise(gba, 1);
+    scheduler_step(gba);
+    CHECK(!gba->hle_irq);
+    scheduler_step(gba);
+    CHECK(gba->hle_irq && gba->cpu.r[13] == 0x03007f88);
+    CHECK(read_at(gba, 0x03007f90, 4) == 7);
+    write_at(gba, 0x04000202, 2, 1);
+    for (unsigned i = 0; i < 3; ++i)
+        scheduler_step(gba);
+    CHECK(!gba->hle_irq && gba->cpu.r[2] == 7 && gba->cpu.r[15] == ROM_BASE);
+    CHECK(gba->cpu.r[13] == 0x03007f00);
+}
+
 static void synthetic_bios(void)
 {
     Gba *gba = gba_create();
@@ -337,6 +379,9 @@ static void synthetic_bios(void)
     CHECK(fwrite(bios, 1, sizeof(bios), file) == sizeof(bios));
     CHECK(fclose(file) == 0);
     CHECK(gba_load_bios(gba, path));
+    file = fopen(path, "ab");
+    CHECK(file && fputc(0, file) == 0 && fclose(file) == 0);
+    CHECK(!gba_load_bios(gba, path));
     CHECK(unlink(path) == 0);
     const uint32_t code[] = {0xe321f01f, 0xef060000, 0xe12fff10, 0x212adf08};
     program(gba, code, sizeof(code) / sizeof(*code));
@@ -361,6 +406,13 @@ static void synthetic_bios(void)
     scheduler_step(gba);
     CHECK(gba->cpu.r[15] == ROM_BASE + 14 && gba->cpu.cpsr == 0x3f);
     CHECK(cpu_step(gba) && gba->cpu.r[1] == 42);
+    gba->cpu.r[15] = 0x10000000;
+    CHECK(cpu_step(gba) && gba->cpu.r[15] == 0x0c);
+    CHECK((gba->cpu.cpsr & 31) == 0x17 && gba->cpu.r[14] == 0x10000004);
+    CHECK(cpu_step(gba) && gba->cpu.r[15] == 0x10000000 && gba->cpu.cpsr == 0x3f);
+    cpu_exception(&gba->cpu, 0x11, 0x1c, ROM_BASE + 18);
+    CHECK((gba->cpu.cpsr & 0xff) == 0xd1 && gba->cpu.spsr[1] == 0x3f);
+    CHECK(cpu_step(gba) && gba->cpu.r[15] == ROM_BASE + 14 && gba->cpu.cpsr == 0x3f);
     gba_destroy(gba);
 }
 
@@ -404,6 +456,13 @@ static void scheduler_fixture(Gba *gba)
     CHECK(gba->dma[0].dst == 0x03000000 && (gba->io[0xbb] & 128));
     dma_request(gba, 2);
     CHECK(gba->dma[0].pending && gba->dma[1].pending);
+
+    const uint32_t prefetch[] = {0xe5910000, 0xe1a00000}; /* LDR; NOP */
+    program(gba, prefetch, 2);
+    gba->cpu.r[1] = 0x02000000;
+    write_at(gba, 0x04000204, 2, 0x4010);
+    CHECK(cpu_step(gba) && gba->prefetch_cycles >= 4);
+    CHECK(cpu_step(gba) && gba->step_cycles == 1);
 }
 
 static void video_fixture(Gba *gba)
@@ -423,6 +482,15 @@ static void video_fixture(Gba *gba)
     write_at(gba, 0x04000000, 2, 0x1100);
     video_scanline(gba);
     CHECK(pixel(gba, 0, 0) == 0xff0000ff);
+    write_at(gba, 0x07000000, 2, 0x100);
+    write_at(gba, 0x07000006, 2, 0x100);
+    write_at(gba, 0x0700001e, 2, 0x100);
+    video_scanline(gba);
+    CHECK(pixel(gba, 0, 0) == 0xff0000ff);
+    write_at(gba, 0x07000006, 2, 0x200);
+    video_scanline(gba);
+    CHECK(pixel(gba, 0, 0) == 0xffff0000);
+    CHECK(pixel(gba, 2, 0) == 0xff0000ff);
     write_at(gba, 0x07000000, 2, 0x400);
     write_at(gba, 0x04000050, 2, 0x100);
     write_at(gba, 0x04000052, 2, 0x0808);
@@ -433,6 +501,14 @@ static void video_fixture(Gba *gba)
     write_at(gba, 0x0400004a, 2, 0x0100);
     video_scanline(gba);
     CHECK(pixel(gba, 0, 0) == 0xffff0000 && pixel(gba, 4, 0) == 0xff000000);
+    write_at(gba, 0x04000000, 2, 0x100);
+    write_at(gba, 0x04000008, 2, 0x140);
+    write_at(gba, 0x0400004c, 2, 7);
+    write_at(gba, 0x04000050, 2, 0x81);
+    write_at(gba, 0x04000054, 2, 8);
+    video_scanline(gba);
+    CHECK(pixel(gba, 7, 0) == 0xffff7b7b);
+    write_at(gba, 0x04000050, 2, 0);
     write_at(gba, 0x0400000c, 2, 0x100);
     for (unsigned mode = 1; mode <= 5; ++mode) {
         write_at(gba, 0x04000000, 2, 0x400 | mode | (mode >= 4 ? 0x10 : 0));
@@ -447,6 +523,17 @@ static void video_fixture(Gba *gba)
         video_scanline(gba);
         CHECK(pixel(gba, 0, 0) == 0xff00ff00);
     }
+    gba->line = 7;
+    write_at(gba, 0x04000028, 4, 0x100);
+    write_at(gba, 0x0400002c, 4, 0);
+    write_at(gba, 0x0600a002, 2, 31);
+    video_scanline(gba);
+    CHECK(pixel(gba, 0, 7) == 0xffff0000);
+    ++gba->line;
+    video_line_start(gba);
+    write_at(gba, 0x0600a000 + 322, 2, 31 << 10);
+    video_scanline(gba);
+    CHECK(pixel(gba, 0, 8) == 0xff0000ff);
 }
 
 static void audio_fixture(Gba *gba)
@@ -469,6 +556,18 @@ static void audio_fixture(Gba *gba)
     for (unsigned i = 0; i < 512; ++i)
         scheduler_step(gba);
     CHECK(gba_read_audio(gba, stereo, 2) == 1 && stereo[0] != 0 && stereo[0] == stereo[1]);
+
+    for (unsigned i = 0; i < 4; ++i)
+        write_at(gba, 0x02000000 + i * 4, 4, 0x10101010 + i);
+    write_at(gba, 0x040000bc, 4, 0x02000000);
+    write_at(gba, 0x040000c0, 4, 0x040000a0);
+    write_at(gba, 0x040000c4, 4, 0xb2000001);
+    audio_timer(gba, 0);
+    CHECK(gba->dma[1].pending);
+    for (unsigned i = 0; i < 4; ++i)
+        scheduler_step(gba);
+    CHECK(!gba->dma[1].pending && (gba->io[0xc7] & 128));
+    CHECK(gba->audio.fifo[0].count == 17 && gba->dma[1].src == 0x02000010);
 }
 
 static void flash_unlock(Gba *gba, unsigned command)
@@ -543,6 +642,7 @@ int main(int argc, char **argv)
     video_fetch(gba);
     hardware(gba);
     cpu_families(gba);
+    hle_fixture(gba);
     synthetic_bios();
     scheduler_fixture(gba);
     video_fixture(gba);

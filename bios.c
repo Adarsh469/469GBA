@@ -221,6 +221,61 @@ static bool huffman(Gba *gba)
     return true;
 }
 
+static int sine(unsigned angle)
+{
+    static const int16_t quarter[65] = {
+        0, 402, 804, 1205, 1606, 2006, 2404, 2801,
+        3196, 3590, 3981, 4370, 4756, 5139, 5520, 5897,
+        6270, 6639, 7005, 7366, 7723, 8076, 8423, 8765,
+        9102, 9434, 9760, 10080, 10394, 10702, 11003, 11297,
+        11585, 11866, 12140, 12406, 12665, 12916, 13160, 13395,
+        13623, 13842, 14053, 14256, 14449, 14635, 14811, 14978,
+        15137, 15286, 15426, 15557, 15679, 15791, 15893, 15986,
+        16069, 16143, 16207, 16261, 16305, 16340, 16364, 16379,
+        16384,
+    };
+    unsigned phase = angle & 63;
+    unsigned position = angle & 64 ? 64 - phase : phase;
+    return angle & 128 ? -quarter[position] : quarter[position];
+}
+
+static bool affine_set(Gba *gba, bool object)
+{
+    const uint32_t *r = gba->cpu.r;
+    uint32_t src = r[0], dst = r[1];
+    unsigned stride = object ? r[3] : 2;
+    for (uint32_t i = 0; i < r[2]; ++i) {
+        uint32_t cx = 0, cy = 0, screen_x = 0, screen_y = 0, sx, sy, angle, padding;
+        if (!object &&
+            (!stream_read(gba, &src, 4, &cx) || !stream_read(gba, &src, 4, &cy) ||
+             !stream_read(gba, &src, 2, &screen_x) || !stream_read(gba, &src, 2, &screen_y)))
+            return false;
+        if (!stream_read(gba, &src, 2, &sx) || !stream_read(gba, &src, 2, &sy) ||
+            !stream_read(gba, &src, 2, &angle) || !stream_read(gba, &src, 2, &padding))
+            return false;
+        int sn = sine(angle >> 8), cs = sine((angle >> 8) + 64);
+        int32_t matrix[] = {
+            (cs * (int16_t)sx) >> 14, -(sn * (int16_t)sx >> 14),
+            (sn * (int16_t)sy) >> 14, (cs * (int16_t)sy) >> 14
+        };
+        for (unsigned j = 0; j < 4; ++j) {
+            bus_write(gba, dst, 2, (uint16_t)matrix[j]);
+            gba->step_cycles += bus_cycles(gba, dst, 2, j != 0 && stride == 2);
+            dst += stride;
+        }
+        if (!object) {
+            uint32_t x = cx - (uint32_t)(matrix[0] * (int16_t)screen_x) -
+                              (uint32_t)(matrix[1] * (int16_t)screen_y);
+            uint32_t y = cy - (uint32_t)(matrix[2] * (int16_t)screen_x) -
+                              (uint32_t)(matrix[3] * (int16_t)screen_y);
+            bus_write(gba, dst, 4, x);
+            bus_write(gba, dst + 4, 4, y);
+            dst += 8;
+        }
+    }
+    return true;
+}
+
 static int32_t arctan(int32_t tangent, uint32_t *square, uint32_t *coefficient)
 {
     static const unsigned constants[] = {0x390, 0x91c, 0xfb6, 0x16aa, 0x2081, 0x3651, 0xa2f9};
@@ -281,6 +336,7 @@ bool bios_hle(Gba *gba, unsigned call)
         if (flags & 64) audio_write(gba, 0x84, 0);
         if (flags & 128) {
             memset(gba->io + 2, 0, 0x5e);
+            video_reference_write(gba, 0x28, 24);
             memset(gba->io + 0xb0, 0, 0x60);
             memset(gba->io + 0x200, 0, 10);
             memset(gba->dma, 0, sizeof(gba->dma));
@@ -329,10 +385,15 @@ bool bios_hle(Gba *gba, unsigned call)
     case 9: r[0] = (uint32_t)arctan((int32_t)r[0], &r[1], &r[3]); return true;
     case 10: r[0] = arctan2(r); return true;
     case 0x0b: case 0x0c: return copy(gba, call == 0x0c);
+    case 0x0e: case 0x0f: return affine_set(gba, call == 0x0f);
     case 0x10: return bit_unpack(gba);
     case 0x11: case 0x12: case 0x14: case 0x15: case 0x16: case 0x17: case 0x18:
         return decompress(gba, call);
     case 0x13: return huffman(gba);
+    case 0x19:
+        gba->io[0x88] = 0;
+        gba->io[0x89] = (gba->io[0x89] & 0xc0) | (r[0] ? 2 : 0);
+        return true;
     default:
         gba->fault.kind = GBA_FAULT_SWI;
         gba->fault.data_address = call;

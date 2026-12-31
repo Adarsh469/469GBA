@@ -182,6 +182,58 @@ static bool software_interrupt(Gba *gba, unsigned call)
     return bios_hle(gba, call);
 }
 
+static bool gamepak(uint32_t address)
+{
+    unsigned region = address >> 24;
+    return region >= 8 && region <= 13;
+}
+
+void cpu_prefetch(Gba *gba, unsigned idle)
+{
+    if (!(gba->io[0x205] & 0x40) || !gamepak(gba->prefetch_address))
+        return;
+    unsigned capacity = 8 * bus_cycles(gba, gba->prefetch_address, 2, true);
+    gba->prefetch_cycles += idle;
+    if (gba->prefetch_cycles > capacity)
+        gba->prefetch_cycles = capacity;
+}
+
+static unsigned fetch_cycles(Gba *gba, uint32_t address, unsigned width)
+{
+    unsigned cycles = bus_cycles(gba, address, width, gba->fetch_sequential);
+    if (address == gba->prefetch_address && (gba->io[0x205] & 0x40) &&
+        gamepak(address) && (address & 0x1ffff) && gba->prefetch_cycles) {
+        unsigned credit = gba->prefetch_cycles < cycles - 1 ? gba->prefetch_cycles : cycles - 1;
+        cycles -= credit;
+        gba->prefetch_cycles -= credit;
+    } else {
+        gba->prefetch_cycles = 0;
+    }
+    gba->prefetch_address = address + width;
+    return cycles;
+}
+
+static void data_cycles(Gba *gba, uint32_t address, unsigned width, bool sequential)
+{
+    unsigned cycles = bus_cycles(gba, address, width, sequential);
+    if (address >> 24 >= 8) {
+        gba->prefetch_cycles = 0;
+        gba->fetch_sequential = false;
+    } else {
+        cpu_prefetch(gba, cycles);
+        if (!(gba->io[0x205] & 0x40))
+            gba->fetch_sequential = false;
+    }
+    gba->step_cycles += cycles;
+    cpu_sync(gba);
+}
+
+static void internal_cycles(Gba *gba, unsigned cycles)
+{
+    gba->step_cycles += cycles;
+    cpu_prefetch(gba, cycles);
+}
+
 static bool block(Gba *gba, unsigned rn, unsigned list, bool load,
                   bool pre, bool up, bool writeback, bool user, uint32_t pc)
 {
@@ -205,9 +257,7 @@ static bool block(Gba *gba, unsigned rn, unsigned list, bool load,
         uint32_t *slot = user && !restore && i >= 8 && i < 15 &&
                          (bank == 1 || (bank && i >= 13)) ?
                          &cpu->bank[0][i - 8] : &cpu->r[i];
-        gba->step_cycles += bus_cycles(gba, address, 4, i != first);
-        gba->fetch_sequential = false;
-        cpu_sync(gba);
+        data_cycles(gba, address, 4, i != first);
         uint32_t value;
         if (load) {
             if (!bus_read(gba, address, 4, &value))
@@ -234,13 +284,25 @@ static bool block(Gba *gba, unsigned rn, unsigned list, bool load,
         else
             cpu->r[rn] = end;
     }
-    gba->step_cycles += load;
+    internal_cycles(gba, load);
     return true;
 
 fault:
     gba->fault.kind = GBA_FAULT_DATA;
     gba->fault.data_address = address;
     return false;
+}
+
+static unsigned multiply_cycles(uint32_t multiplier, bool signed_product)
+{
+    unsigned count = 1;
+    while (count < 4) {
+        uint32_t upper = multiplier >> (8 * count);
+        if (!upper || (signed_product && upper == (UINT32_MAX >> (8 * count))))
+            break;
+        ++count;
+    }
+    return count;
 }
 
 static void multiply(Cpu *cpu, uint32_t ins, bool wide)
@@ -268,10 +330,8 @@ static void multiply(Cpu *cpu, uint32_t ins, bool wide)
 static bool memory(Gba *gba, unsigned rd, uint32_t pc, uint32_t address,
                    unsigned width, bool load, bool signed_load)
 {
-    gba->step_cycles += bus_cycles(gba, address, width, false);
-    cpu_sync(gba);
-    gba->step_cycles += load;
-    gba->fetch_sequential = false;
+    data_cycles(gba, address, width, false);
+    internal_cycles(gba, load);
     bool backup = address >> 24 == 14 || address >> 24 == 15;
     uint32_t aligned = backup ? address : address & ~(width - 1);
     uint32_t value;
@@ -388,16 +448,9 @@ static bool arm(Gba *gba, uint32_t ins, uint32_t pc)
         return true;
     }
     if ((ins & 0x0fc000f0) == 0x00000090 || (ins & 0x0f8000f0) == 0x00800090) {
-        uint32_t multiplier = cpu->r[(ins >> 8) & 15];
-        unsigned cycles = 1;
         bool signed_product = !(ins & 0x800000) || (ins & 0x400000);
-        while (cycles < 4) {
-            uint32_t upper = multiplier >> (8 * cycles);
-            if (!upper || (signed_product && upper == (UINT32_MAX >> (8 * cycles))))
-                break;
-            ++cycles;
-        }
-        gba->step_cycles += cycles + !!(ins & 0x800000) + !!(ins & 0x200000);
+        internal_cycles(gba, multiply_cycles(cpu->r[(ins >> 8) & 15], signed_product) +
+                        !!(ins & 0x800000) + !!(ins & 0x200000));
         multiply(cpu, ins, ins & 0x800000);
         return true;
     }
@@ -407,6 +460,7 @@ static bool arm(Gba *gba, uint32_t ins, uint32_t pc)
         unsigned width = ins & 0x400000 ? 1 : 4;
         if (!memory(gba, rd, pc, address, width, true, false))
             return false;
+        data_cycles(gba, address, width, false);
         if (!bus_write(gba, address & ~(width - 1), width, source)) {
             gba->fault.kind = GBA_FAULT_DATA;
             gba->fault.data_address = address;
@@ -440,7 +494,7 @@ static bool arm(Gba *gba, uint32_t ins, uint32_t pc)
         if (by_register && rs == 15)
             return false;
         if (by_register) {
-            ++gba->step_cycles;
+            internal_cycles(gba, 1);
             a = reg(cpu, rn, pc + 4);
         }
         unsigned amount = by_register ? cpu->r[rs] & 255 : (ins >> 7) & 31;
@@ -457,20 +511,26 @@ static bool arm(Gba *gba, uint32_t ins, uint32_t pc)
     return true;
 }
 
-static void thumb_alu(Cpu *cpu, unsigned ins)
+static void thumb_alu(Gba *gba, unsigned ins)
 {
+    Cpu *cpu = &gba->cpu;
     unsigned op = (ins >> 6) & 15, rd = ins & 7;
     uint32_t a = cpu->r[rd], b = cpu->r[(ins >> 3) & 7];
     bool carry = cpu->cpsr & C;
     switch (op) {
     case 2: case 3: case 4: case 7:
+        internal_cycles(gba, 1);
         b = shift(a, op == 7 ? 3 : op - 2, b & 255, false, &carry);
         cpu->r[rd] = alu(cpu, 13, 0, b, carry, true);
         return;
     case 8: alu(cpu, 8, a, b, carry, true); return;
     case 9: cpu->r[rd] = add(cpu, 0, ~b, true, true); return;
     case 10: case 11: alu(cpu, op, a, b, carry, true); return;
-    case 13: cpu->r[rd] = a * b; nz(cpu, cpu->r[rd]); return;
+    case 13:
+        internal_cycles(gba, multiply_cycles(a, true));
+        cpu->r[rd] = a * b;
+        nz(cpu, cpu->r[rd]);
+        return;
     default: cpu->r[rd] = alu(cpu, op, a, b, carry, true); return;
     }
 }
@@ -498,7 +558,7 @@ static bool thumb(Gba *gba, unsigned ins, uint32_t pc)
         if (op != 10)
             cpu->r[rd] = value;
     } else if ((ins & 0xfc00) == 0x4000) {
-        thumb_alu(cpu, ins);
+        thumb_alu(gba, ins);
     } else if ((ins & 0xfc00) == 0x4400) {
         unsigned op = (ins >> 8) & 3;
         rd |= (ins >> 4) & 8;
@@ -568,18 +628,21 @@ bool cpu_step(Gba *gba)
     uint32_t address = cpu->r[15], opcode;
     unsigned width = is_thumb ? 2 : 4;
     if (gba->hle_irq && address == 0x00003ff0) {
+        uint32_t stack = cpu->r[13], link;
         for (unsigned i = 0; i < 4; ++i)
-            cpu->r[i] = gba->irq_saved[i];
-        cpu->r[12] = gba->irq_saved[4];
+            bus_read(gba, stack + 4 * i, 4, &cpu->r[i]);
+        bus_read(gba, stack + 16, 4, &cpu->r[12]);
+        bus_read(gba, stack + 20, 4, &link);
+        cpu->r[13] += 24;
         set_cpsr(cpu, cpu->spsr[2]);
-        set_reg(cpu, 15, gba->irq_saved[5]);
+        set_reg(cpu, 15, link - 4);
         gba->hle_irq = false;
         gba->bios_latch = 0xe25ef004;
-        gba->step_cycles = 3;
+        gba->step_cycles = 9;
         gba->fetch_sequential = false;
         return true;
     }
-    gba->step_cycles = bus_cycles(gba, address, width, gba->fetch_sequential);
+    gba->step_cycles = fetch_cycles(gba, address, width);
     gba->fetch_sequential = true;
     gba->executing = address;
     cpu->branched = false;
@@ -600,6 +663,7 @@ bool cpu_step(Gba *gba)
     cpu->r[15] += width;
     if (is_thumb ? thumb(gba, opcode, address + 4) : arm(gba, opcode, address + 8)) {
         if (cpu->branched) {
+            gba->prefetch_cycles = 0;
             unsigned target_width = cpu->cpsr & T ? 2 : 4;
             gba->step_cycles += bus_cycles(gba, cpu->r[15], target_width, false) +
                 bus_cycles(gba, cpu->r[15] + target_width, target_width, true);
@@ -631,19 +695,21 @@ bool cpu_irq(Gba *gba)
         bus_read(gba, 0x03007ffc, 4, &handler);
         if (!handler || gba->hle_irq)
             return false;
-        for (unsigned i = 0; i < 4; ++i)
-            gba->irq_saved[i] = cpu->r[i];
-        gba->irq_saved[4] = cpu->r[12];
-        gba->irq_saved[5] = next;
     }
     cpu_exception(cpu, 0x12, 0x18, next + 4);
     if (!gba->has_bios) {
         gba->hle_irq = true;
         gba->bios_latch = 0xe55ec002;
+        cpu->r[13] -= 24;
+        for (unsigned i = 0; i < 4; ++i)
+            bus_write(gba, cpu->r[13] + 4 * i, 4, cpu->r[i]);
+        bus_write(gba, cpu->r[13] + 16, 4, cpu->r[12]);
+        bus_write(gba, cpu->r[13] + 20, 4, cpu->r[14]);
         cpu->r[0] = 0x04000000;
         cpu->r[14] = 0x3ff0;
         exchange(cpu, handler);
     }
     gba->fetch_sequential = false;
+    gba->prefetch_cycles = 0;
     return true;
 }

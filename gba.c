@@ -38,6 +38,8 @@ void gba_reset(Gba *gba)
     gba->open_bus = 0;
     gba->mem_control = 0x0d000020;
     gba->clocked_cpu = false;
+    gba->prefetch_cycles = 0;
+    gba->prefetch_address = 0;
     gba->fault = (GbaFault){0};
     memset(gba->ewram, 0, sizeof(gba->ewram));
     memset(gba->iwram, 0, sizeof(gba->iwram));
@@ -56,6 +58,9 @@ void gba_reset(Gba *gba)
     gba->cycles = gba->frames = 0;
     gba->halted = gba->key_match = gba->fetch_sequential = gba->hle_irq = false;
     gba->wait_irq = 0;
+    gba->irq_due = 0;
+    memset(gba->bg_reference, 0, sizeof(gba->bg_reference));
+    memset(gba->bg_mosaic_reference, 0, sizeof(gba->bg_mosaic_reference));
     memset(gba->timers, 0, sizeof(gba->timers));
     memset(gba->dma, 0, sizeof(gba->dma));
     for (size_t i = 0; i < GBA_WIDTH * GBA_HEIGHT; ++i)

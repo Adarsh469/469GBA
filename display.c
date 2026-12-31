@@ -27,6 +27,7 @@ bool display_tick(Gba *gba)
         gba->cycle = 0;
         if (++gba->line == FRAME_LINES)
             gba->line = 0;
+        video_line_start(gba);
         if (gba->line == GBA_HEIGHT) {
             if (gba->io[4] & 8)
                 irq_raise(gba, 1);

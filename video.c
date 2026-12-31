@@ -48,14 +48,45 @@ static int affine_ref(const uint8_t *reg)
     return (int)((int64_t)value - (value & 0x08000000 ? 0x10000000 : 0));
 }
 
+void video_reference_write(Gba *gba, unsigned offset, unsigned width)
+{
+    for (unsigned bg = 0; bg < 2; ++bg)
+        for (unsigned axis = 0; axis < 2; ++axis) {
+            unsigned reg = 0x28 + bg * 16 + axis * 4;
+            if (offset < reg + 4 && offset + width > reg) {
+                int32_t value = affine_ref(gba->io + reg);
+                gba->bg_reference[bg][axis] = value;
+                gba->bg_mosaic_reference[bg][axis] = value;
+            }
+        }
+}
+
+void video_line_start(Gba *gba)
+{
+    if (!gba->line) {
+        video_reference_write(gba, 0x28, 24);
+        return;
+    }
+    if (gba->line >= GBA_HEIGHT)
+        return;
+    unsigned span = 1 + (gba->io[0x4c] >> 4);
+    for (unsigned bg = 0; bg < 2; ++bg)
+        for (unsigned axis = 0; axis < 2; ++axis) {
+            unsigned reg = 0x22 + bg * 16 + axis * 4;
+            gba->bg_reference[bg][axis] += (int16_t)le16(gba->io + reg);
+            if (gba->line % span == 0)
+                gba->bg_mosaic_reference[bg][axis] = gba->bg_reference[bg][axis];
+        }
+}
+
 static int transformed_bg(const Gba *gba, unsigned bg, unsigned mode,
-                          unsigned x, unsigned y, unsigned cnt)
+                          unsigned x, unsigned cnt)
 {
     const uint8_t *reg = gba->io + 0x20 + (bg - 2) * 16;
-    int sx = (affine_ref(reg + 8) + (int16_t)le16(reg) * (int)x +
-              (int16_t)le16(reg + 2) * (int)y) >> 8;
-    int sy = (affine_ref(reg + 12) + (int16_t)le16(reg + 4) * (int)x +
-              (int16_t)le16(reg + 6) * (int)y) >> 8;
+    const int32_t *origin = cnt & 64 ? gba->bg_mosaic_reference[bg - 2] :
+                                        gba->bg_reference[bg - 2];
+    int sx = (origin[0] + (int16_t)le16(reg) * (int)x) >> 8;
+    int sy = (origin[1] + (int16_t)le16(reg + 4) * (int)x) >> 8;
     if (mode >= 3) {
         int width = mode == 5 ? 160 : 240, height = mode == 5 ? 128 : 160;
         if (sx < 0 || sy < 0 || sx >= width || sy >= height)
@@ -120,7 +151,7 @@ static void objects(const Gba *gba, unsigned control, Pixel *pixels, bool *windo
         for (int dx = ox < 0 ? -ox : 0; dx < box_w && ox + dx < GBA_WIDTH; ++dx) {
             int x = ox + dx;
             unsigned rank = ((c >> 10) & 3) * 5;
-            if (kind != 2 && rank >= pixels[x].rank)
+            if (kind != 2 && pixels[x].rank != 32)
                 continue;
             int sx = dx, sy = oy;
             if (a & 0x1000)
@@ -237,7 +268,7 @@ void video_scanline(Gba *gba)
                 sy -= sy % (1 + (gba->io[0x4c] >> 4));
             }
             int color = mode == 0 || (mode == 1 && bg < 2) ?
-                        text_bg(gba, bg, sx, sy, cnt) : transformed_bg(gba, bg, mode, sx, sy, cnt);
+                        text_bg(gba, bg, sx, sy, cnt) : transformed_bg(gba, bg, mode, sx, cnt);
             if (color < 0)
                 continue;
             Pixel next = {(unsigned)color, bg, rank, false};
