@@ -1,32 +1,26 @@
 # GBA469
 
-GBA469 is a C11 Game Boy Advance emulator for small homebrew cartridges. The
-desktop app uses SDL2 for keyboard input, nearest-neighbor integer scaling, and
-frame pacing at about 59.74 frames per second.
+GBA469 is a C11 Game Boy Advance emulator with an SDL-free deterministic core
+and an SDL2 desktop frontend. The frontend uses nearest-neighbor integer
+scaling, keyboard input, queued stereo audio, and pacing at about 59.74 Hz.
 
-## Build and run
+## Build and launch
 
 Install a C11 compiler, Make, pkg-config, SDL2 development headers, and Python 3.
-Python builds the demo cartridge using the standard library.
+Keep cartridges, BIOS images, and saves outside Git.
 
 ```sh
 make
-make demo-rom
-./gba469 demo.gba
-./gba469 --headless --frames 10 demo.gba
-make test
+./gba469 --bios /path/to/gba-bios.bin --stats /path/to/game.gba
 ```
 
-Use `./gba469 ROM.gba` to open another cartridge. The core accepts files from
-192 bytes through 32 MiB. Headless mode runs a fixed frame count without
-initializing SDL. The desktop also accepts `--frames N` for bounded runs.
-
-## Square Chase
-
-Use the D-pad to move the blue square onto the red target. The square turns
-green when it reaches the target. Start resets the board. The generated ROM
-contains ARM startup and Thumb gameplay, including VBlank polling and VRAM
-drawing. It is designed for direct cartridge boot and omits the BIOS logo data.
+Use a local 16 KiB GBA BIOS dump for reset-vector boot. Without `--bios`, the
+emulator starts directly in the cartridge and provides behavior-level
+implementations of common BIOS services. Unimplemented services report their
+SWI number and stop execution. The desktop accepts `--frames N` for a bounded
+run. `--headless --frames N` runs unpaced and initializes neither SDL video nor
+SDL audio. `--stats` reports host frame rate, mean and p95 frame work, missed
+pacing deadlines, and audio queue underruns. Headless rate measures throughput.
 
 | Keyboard | GBA |
 | --- | --- |
@@ -36,38 +30,84 @@ drawing. It is designed for direct cartridge boot and omits the BIOS logo data.
 | Enter | Start |
 | Backspace | Select |
 
-The desktop clears held buttons on focus loss.
+The desktop clears held buttons when it loses focus.
 
-## Core and supported hardware
+## Save and relaunch
 
-`gba.h` exposes the SDL-free core. Create a machine, load a ROM from memory or
-file, set the ten-bit pressed-button mask, and step one frame at a time.
-The framebuffer holds 240×160 opaque ARGB8888 pixels. A failed frame exposes
-the fetch address, instruction state, and opcode when available. A data
-access fault also gives the data address. Reset retains the cartridge and
-reinitializes the machine in ARM System mode at `0x08000000` with its stack
-at `0x03007f00`.
+Save from the game's own menu, then close the emulator normally. The emulator
+writes changed backup memory to an adjacent `<stem>.sav` by atomically replacing
+the previous file. Launching the same ROM again reloads that file after checking
+its size. The cartridge directory needs to be writable to create a save.
 
-- **ARM:** condition codes, NZCV, data processing with immediate and
-  register-controlled shifts, byte/halfword/word loads and stores, signed
-  byte/halfword loads, B, BL, and BX.
-- **Thumb:** immediate and register arithmetic, shifts, logical operations,
-  comparisons, high-register ADD/CMP/MOV, literal loads, register/immediate/SP
-  offset transfers, PC/SP address arithmetic, conditional and unconditional
-  branches, BL, and BX.
-- **Bus:** little-endian EWRAM, IWRAM, I/O, palette RAM, VRAM, OAM, and three
-  cartridge windows, with RAM mirrors and width-sensitive video memory writes.
-  Unmapped data accesses and ROM writes fault. Cartridge reads beyond the
-  loaded image also fault.
-- **LCD and keypad:** untransformed Mode 3 BG2 bitmap scanlines, forced blank,
-  DISPCNT, DISPSTAT, VCOUNT, and active-low KEYINPUT. Timing uses 1232 cycles
-  per line and 228 lines per frame, with one provisional cycle per executed
-  instruction or skipped conditional instruction.
+Save type is inferred from the ROM's backup-library signature. Use
+`--save-type auto|none|sram|flash64|flash128|eeprom512|eeprom8k` to set an explicit
+type when needed. Capacity is 32 KiB for SRAM, 64 or 128 KiB for Flash, and 512
+bytes or 8 KiB for EEPROM. With automatic EEPROM detection, the emulator can
+select the larger geometry from the DMA command or a matching existing save.
 
-CPU timing excludes wait states and pipeline costs. Other I/O registers are
-passive storage within the mapped I/O range. BIOS, IRQs, exceptions, other
-display modes, affine transforms, sprites, DMA, audio, saves, and general
-commercial compatibility are future work.
+## Square Chase and verification
 
-Hardware references are the [ARM7TDMI Technical Reference Manual](https://documentation-service.arm.com/static/5f4786a179ff4c392c0ff819)
-and [GBATEK](https://mgba-emu.github.io/gbatek/).
+```sh
+make test
+./gba469 demo.gba
+./gba469 --headless --frames 10 demo.gba
+```
+
+Square Chase is generated by `demo.py` when running `make test` or
+`make demo-rom`. Use the D-pad to move the blue square onto the red target.
+The square turns green on contact, and Start resets the board. Use direct boot
+for the demo because its homebrew header omits the BIOS logo.
+
+The SDL-free tests cover Square Chase, ARM and Thumb instructions, CPU mode
+banking, synthetic BIOS reset and exception returns, IRQ and HALT, bus and
+timer behavior, DMA arbitration, display modes and compositing, synthetic PSG
+and FIFO audio, and backup memory round trips. The tests and both homebrew
+ROM boots also passed with GCC AddressSanitizer and UndefinedBehaviorSanitizer.
+Leak detection was disabled under the sandbox tracing environment. The synthetic BIOS is assembled
+from original fixture instructions in the test and has no retail firmware data.
+
+The official GBArcade v0.1.4 release and mGBA test suite v0-r76 were exercised from
+local copies. An X11 run of commit `dfd0d9e` verified the menu and Brick Break
+paddle movement through the normal CLI. It sustained 120.09 seconds of GBArcade
+input and rendered 7,500 frames at 59.727 Hz, with 6.530 ms mean work, 8.519 ms
+p95 work, seven missed deadlines, and zero audio underruns using the SDL dummy
+audio sink. After a game-over, later inputs selected Asteroids. A separate
+framebuffer-driven run on the timing follow-up stayed in Brick Break for 7,200
+consecutive emulated frames and reached Level 2. [GBArcade release](https://github.com/emmabritton/gba_gbarcade/releases/tag/v0.1.4) · [mGBA test suite](https://github.com/mgba-emu/suite)
+
+Observed test counts at `e017509` from mGBA suite v0-r76 with direct boot and HLE.
+
+| Group | Passed |
+| --- | ---: |
+| Memory | 1496 / 1552 |
+| I/O reads | 123 / 123 |
+| Timing | 1192 / 1920 |
+| Timer count-up | 413 / 936 |
+| Timer IRQ | 3 / 90 |
+| Shifter | 140 / 140 |
+| Carry | 93 / 93 |
+| Multiply long | 52 / 72 |
+| BIOS math | 615 / 615 |
+| DMA | 1148 / 1256 |
+| Miscellaneous edge cases | 7 / 10 |
+
+The suite's video group provides visual checks without an aggregate counter.
+The original framebuffer tests cover modes 0–5.
+
+## Hardware coverage and limits
+
+The core models ARMv4T integer instructions and processor modes, the BIOS
+mapping and exception vectors, Game Pak waits, timer and LCD events, interrupt
+delivery, and DMA. Display modes 0–5 support tiled, affine, and bitmap
+backgrounds, sprites, windows, blend effects, and mosaic. Audio mixes PSG and
+timer-driven Direct Sound into a deterministic stereo stream.
+
+Hardware edge cases still differ, particularly instruction and interrupt
+timing, Game Pak prefetch, invalid DMA accesses, multiply flag behavior,
+scanline and OAM contention, and PSG timing. BIOS HLE is a subset and does not
+provide a complete low-power STOP or every BIOS sound-driver service. Link
+cable and wireless communication, RTC and sensor cartridges, rumble, and other
+special cartridge peripherals are outside this milestone. Commercial games
+have not been verified here.
+
+[ARM7TDMI Technical Reference Manual](https://documentation-service.arm.com/static/5f4786a179ff4c392c0ff819) · [GBATEK](https://mgba-emu.github.io/gbatek/)
