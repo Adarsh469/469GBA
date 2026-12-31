@@ -63,7 +63,7 @@ static bool desktop(Gba *gba, unsigned long limit)
         fprintf(stderr, "SDL: %s\n", SDL_GetError());
         return false;
     }
-    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+    SDL_SetHintWithPriority(SDL_HINT_RENDER_SCALE_QUALITY, "0", SDL_HINT_OVERRIDE);
     SDL_Window *window = SDL_CreateWindow("GBA469", SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED, GBA_WIDTH * 3, GBA_HEIGHT * 3, SDL_WINDOW_RESIZABLE);
     SDL_Renderer *renderer = window ? SDL_CreateRenderer(window, -1, 0) : NULL;

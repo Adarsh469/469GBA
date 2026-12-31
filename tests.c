@@ -134,6 +134,57 @@ static void faults_and_cartridge(Gba *gba)
     CHECK(read_at(gba, 0x0dffffff, 1) == 0xb7);
 }
 
+static void video_memory(Gba *gba)
+{
+    const uint32_t stores[] = {0xe5c10001, 0xe5c20001}; /* STRB r0,[r1/r2,#1] */
+    program(gba, stores, 2);
+    CHECK(bus_write(gba, 0x04000000, 2, 0x403));
+    gba->cpu.r[0] = 0x3412;
+    gba->cpu.r[1] = 0x05000000;
+    gba->cpu.r[2] = 0x06000000;
+    CHECK(cpu_step(gba) && cpu_step(gba));
+    CHECK(read_at(gba, 0x05000000, 2) == 0x1212);
+    CHECK(read_at(gba, 0x06000000, 2) == 0x1212);
+
+    CHECK(bus_write(gba, 0x06010000, 4, 0x12345678));
+    CHECK(bus_write(gba, 0x06014000, 4, 0x87654321));
+    for (unsigned mode = 3; mode <= 5; ++mode) {
+        CHECK(bus_write(gba, 0x04000000, 2, mode));
+        for (unsigned width = 1; width <= 4; width *= 2) {
+            CHECK(read_at(gba, 0x06018000, width) == 0);
+            CHECK(bus_write(gba, 0x06018000, width, 0xffffffff));
+            CHECK(read_at(gba, 0x06038000, width) == 0);
+            CHECK(read_at(gba, 0x06010000, 4) == 0x12345678);
+        }
+        CHECK(read_at(gba, 0x0601c000, 4) == 0x87654321);
+    }
+    CHECK(bus_write(gba, 0x0601c000, 2, 0xabcd));
+    CHECK(read_at(gba, 0x06014000, 4) == 0x8765abcd);
+    CHECK(bus_write(gba, 0x04000000, 2, 0));
+    CHECK(read_at(gba, 0x06018000, 4) == 0x12345678);
+    CHECK(bus_write(gba, 0x06018000, 4, 0xaabbccdd));
+    CHECK(read_at(gba, 0x06010000, 4) == 0xaabbccdd);
+}
+
+static void video_fetch(Gba *gba)
+{
+    const uint32_t bx[] = {0xe12fff10}; /* BX r0 */
+    static const struct { uint32_t base, mirror; } regions[] = {
+        {0x06014000, 0x0601c000}, {0x05000000, 0x05000400}, {0x07000000, 0x07000400}
+    };
+    for (size_t i = 0; i < sizeof(regions) / sizeof(*regions); ++i) {
+        program(gba, bx, 1);
+        CHECK(bus_write(gba, 0x04000000, 2, 0x403));
+        CHECK(bus_write(gba, regions[i].base, 2, 0x212a)); /* MOVS r1,#42 */
+        gba->cpu.r[0] = regions[i].mirror | 1;
+        CHECK(cpu_step(gba) && gba->cpu.r[15] == regions[i].mirror);
+        CHECK(cpu_step(gba) && gba->cpu.r[1] == 42);
+    }
+    uint32_t opcode;
+    CHECK(bus_fetch(gba, 0x06018000, 2, &opcode) && opcode == 0);
+    CHECK(!bus_fetch(gba, 0x06000001, 2, &opcode));
+}
+
 static void hardware(Gba *gba)
 {
     gba_reset(gba);
@@ -220,6 +271,8 @@ int main(int argc, char **argv)
     regressions(gba);
     instructions(gba);
     faults_and_cartridge(gba);
+    video_memory(gba);
+    video_fetch(gba);
     hardware(gba);
     integration(gba, argv[1]);
     gba_destroy(gba);

@@ -1,5 +1,17 @@
 #include "internal.h"
 
+static bool bitmap_mode(const Gba *gba)
+{
+    unsigned mode = gba->io[0] & 7;
+    return mode >= 3 && mode <= 5;
+}
+
+static bool vram_hole(const Gba *gba, uint32_t address)
+{
+    unsigned offset = address & 0x1ffff;
+    return offset >= 0x18000 && offset < 0x1c000 && bitmap_mode(gba);
+}
+
 static unsigned vram_offset(uint32_t address)
 {
     unsigned offset = address & 0x1ffff;
@@ -24,7 +36,9 @@ static bool read_byte(const Gba *gba, uint32_t address, uint8_t *out)
         default: *out = gba->io[offset]; return true;
         }
     case 5: *out = gba->palette[offset & 0x3ff]; return true;
-    case 6: *out = gba->vram[vram_offset(address)]; return true;
+    case 6:
+        *out = vram_hole(gba, address) ? 0 : gba->vram[vram_offset(address)];
+        return true;
     case 7: *out = gba->oam[offset & 0x3ff]; return true;
     case 8: case 9: case 10: case 11: case 12: case 13:
         offset = address & 0x1ffffff;
@@ -62,7 +76,10 @@ static void write_byte(Gba *gba, uint32_t address, uint8_t value)
             gba->io[offset] = value;
         break;
     case 5: gba->palette[offset & 0x3ff] = value; break;
-    case 6: gba->vram[vram_offset(address)] = value; break;
+    case 6:
+        if (!vram_hole(gba, address))
+            gba->vram[vram_offset(address)] = value;
+        break;
     case 7: gba->oam[offset & 0x3ff] = value; break;
     }
 }
@@ -74,12 +91,12 @@ bool bus_write(Gba *gba, uint32_t address, unsigned width, uint32_t value)
         (region == 4 && (address & 0xffffff) + width > sizeof(gba->io)))
         return false;
     if (width == 1 && region >= 5) {
-        unsigned mode = gba->io[0] & 7;
-        unsigned obj_start = mode >= 3 && mode <= 5 ? 0x14000 : 0x10000;
+        unsigned obj_start = bitmap_mode(gba) ? 0x14000 : 0x10000;
         if (region == 7 || (region == 6 && vram_offset(address) >= obj_start))
             return true;
         address &= ~1u;
         width = 2;
+        value &= 0xff;
         value |= value << 8;
     }
     for (unsigned i = 0; i < width; ++i)
@@ -91,6 +108,6 @@ bool bus_fetch(const Gba *gba, uint32_t address, unsigned width, uint32_t *value
 {
     unsigned region = address >> 24;
     return !(address & (width - 1)) &&
-           (region == 2 || region == 3 || (region >= 8 && region <= 13)) &&
+           (region == 2 || region == 3 || (region >= 5 && region <= 13)) &&
            bus_read(gba, address, width, value);
 }
