@@ -9,6 +9,7 @@ static void install(Gba *gba, uint8_t *rom, size_t size)
     free(gba->rom);
     gba->rom = rom;
     gba->rom_size = size;
+    save_init(gba);
     gba_reset(gba);
 }
 

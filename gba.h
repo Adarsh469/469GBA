@@ -22,11 +22,20 @@ typedef struct {
     bool thumb, has_opcode;
 } GbaFault;
 
+typedef enum {
+    GBA_SAVE_AUTO, GBA_SAVE_NONE, GBA_SAVE_SRAM, GBA_SAVE_FLASH64,
+    GBA_SAVE_FLASH128, GBA_SAVE_EEPROM512, GBA_SAVE_EEPROM8K
+} GbaSaveType;
+
 Gba *gba_create(void);
 void gba_destroy(Gba *gba);
 /* A successful load copies the cartridge and resets the machine. */
 bool gba_load_rom(Gba *gba, const void *data, size_t size);
 bool gba_load_file(Gba *gba, const char *path);
+/* Set an override before loading a cartridge. */
+bool gba_set_save_type(Gba *gba, GbaSaveType type);
+bool gba_load_save(Gba *gba, const char *path);
+bool gba_flush_save(Gba *gba, const char *path);
 bool gba_load_bios(Gba *gba, const char *path);
 void gba_reset(Gba *gba);
 void gba_set_buttons(Gba *gba, uint16_t pressed);

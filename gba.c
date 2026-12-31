@@ -34,7 +34,10 @@ void gba_reset(Gba *gba)
         gba->cpu.bank[3][5] = 0x03007fe0;
     }
     gba->executing = gba->cpu.r[15];
-    gba->bios_latch = 0;
+    gba->bios_latch = gba->has_bios ? 0 : 0xe129f000;
+    gba->open_bus = 0;
+    gba->mem_control = 0x0d000020;
+    gba->clocked_cpu = false;
     gba->fault = (GbaFault){0};
     memset(gba->ewram, 0, sizeof(gba->ewram));
     memset(gba->iwram, 0, sizeof(gba->iwram));
@@ -45,6 +48,9 @@ void gba_reset(Gba *gba)
     memset(gba->palette, 0, sizeof(gba->palette));
     memset(gba->vram, 0, sizeof(gba->vram));
     memset(gba->oam, 0, sizeof(gba->oam));
+    gba->save.unlock = gba->save.command = gba->save.bank = 0;
+    gba->save.eeprom_input = gba->save.eeprom_output = 0;
+    gba->save.id = false;
     gba->pressed = 0;
     gba->line = gba->cycle = 0;
     gba->cycles = gba->frames = 0;

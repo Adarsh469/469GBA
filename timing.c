@@ -30,7 +30,7 @@ unsigned bus_cycles(const Gba *gba, uint32_t address, unsigned width, bool seque
     if (region == 14 || region == 15)
         return 1 + first[wait & 3];
     if (region == 2)
-        return width == 4 ? 6 : 3;
+        return (16 - ((gba->mem_control >> 24) & 15)) * (width == 4 ? 2 : 1);
     return width == 4 && (region == 5 || region == 6) ? 2 : 1;
 }
 
@@ -140,7 +140,14 @@ static void transfer(Gba *gba, unsigned channel)
     unsigned cycles = bus_cycles(gba, src, width, dma->sequential) +
                       bus_cycles(gba, dst, width, dma->sequential) +
                       (dma->sequential ? 0 : 2);
-    bus_read(gba, src, width, &value);
+    if (!dma->sequential && width == 2 && eeprom_address(gba, dst))
+        eeprom_begin(gba, dma->remaining);
+    if (src >= 0x02000000 && src < 0x0e000000) {
+        bus_read(gba, src, width, &value);
+        dma->latch = width == 2 ? value * 0x10001u : value;
+    } else {
+        value = width == 2 && (dst & 2) ? dma->latch >> 16 : dma->latch;
+    }
     bus_write(gba, dst, width, value);
     dma->sequential = true;
     if (src_mode < 2)
@@ -158,6 +165,14 @@ static void transfer(Gba *gba, unsigned channel)
     }
     gba->fetch_sequential = false;
     advance(gba, cycles);
+}
+
+void cpu_sync(Gba *gba)
+{
+    if (gba->clocked_cpu) {
+        advance(gba, gba->step_cycles);
+        gba->step_cycles = 0;
+    }
 }
 
 void scheduler_step(Gba *gba)
@@ -186,7 +201,10 @@ void scheduler_step(Gba *gba)
         advance(gba, 3);
     } else if (gba->halted) {
         advance(gba, 1);
-    } else if (cpu_step(gba)) {
-        advance(gba, gba->step_cycles);
+    } else {
+        gba->clocked_cpu = true;
+        if (cpu_step(gba))
+            cpu_sync(gba);
+        gba->clocked_cpu = false;
     }
 }

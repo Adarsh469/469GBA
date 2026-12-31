@@ -4,3 +4,8 @@
 a.out
 *.o
 __pycache__/
+
+*.sav
+*.sav.tmp.*
+*.bios
+*.bin

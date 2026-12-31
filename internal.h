@@ -21,7 +21,7 @@ typedef struct {
 } Timer;
 
 typedef struct {
-    uint32_t src, dst;
+    uint32_t src, dst, latch;
     unsigned remaining;
     bool pending, sequential;
 } Dma;
@@ -46,13 +46,20 @@ typedef struct {
     unsigned read, count, sequencer;
 } Audio;
 
+typedef struct {
+    GbaSaveType type, override;
+    uint8_t bytes[0x20000], bits[81];
+    unsigned unlock, command, bank, eeprom_input, eeprom_output, eeprom_address;
+    bool dirty, id;
+} Save;
+
 struct Gba {
     uint8_t *rom;
     size_t rom_size;
     Cpu cpu;
     uint8_t bios[0x4000];
     bool has_bios;
-    uint32_t executing, bios_latch;
+    uint32_t executing, bios_latch, open_bus, mem_control;
     GbaFault fault;
     uint8_t ewram[0x40000], iwram[0x8000], io[0x400];
     uint8_t palette[0x400], vram[0x18000], oam[0x400];
@@ -60,9 +67,11 @@ struct Gba {
     unsigned line, cycle;
     uint64_t cycles, frames;
     unsigned step_cycles;
+    bool clocked_cpu;
     Timer timers[4];
     Dma dma[4];
     Audio audio;
+    Save save;
     bool halted, key_match, fetch_sequential, hle_irq;
     uint16_t wait_irq;
     uint32_t irq_saved[6];
@@ -73,9 +82,9 @@ bool cpu_irq(Gba *gba);
 void cpu_exception(Cpu *cpu, unsigned mode, uint32_t vector, uint32_t link);
 bool bios_hle(Gba *gba, unsigned call);
 bool cpu_step(Gba *gba);
-bool bus_read(const Gba *gba, uint32_t address, unsigned width, uint32_t *value);
+bool bus_read(Gba *gba, uint32_t address, unsigned width, uint32_t *value);
 bool bus_write(Gba *gba, uint32_t address, unsigned width, uint32_t value);
-bool bus_fetch(const Gba *gba, uint32_t address, unsigned width, uint32_t *value);
+bool bus_fetch(Gba *gba, uint32_t address, unsigned width, uint32_t *value);
 static inline unsigned le16(const uint8_t *p)
 {
     return p[0] | ((unsigned)p[1] << 8);
@@ -92,7 +101,16 @@ void dma_request(Gba *gba, unsigned timing);
 void dma_fifo(Gba *gba, unsigned fifo);
 void io_written(Gba *gba, unsigned offset, unsigned width, unsigned old_control);
 unsigned bus_cycles(const Gba *gba, uint32_t address, unsigned width, bool sequential);
+void cpu_sync(Gba *gba);
 void scheduler_step(Gba *gba);
+size_t save_size(GbaSaveType type);
+void save_init(Gba *gba);
+uint8_t save_read_byte(const Gba *gba, unsigned offset);
+void save_write_byte(Gba *gba, unsigned offset, uint8_t value);
+bool eeprom_address(const Gba *gba, uint32_t address);
+void eeprom_begin(Gba *gba, unsigned count);
+void eeprom_write(Gba *gba, unsigned value);
+unsigned eeprom_read(Gba *gba);
 void video_scanline(Gba *gba);
 void audio_tick(Gba *gba);
 void audio_timer(Gba *gba, unsigned timer);

@@ -1,7 +1,10 @@
+#define _POSIX_C_SOURCE 200809L
 #include "internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 #define CHECK(expr) do { \
     if (!(expr)) { \
@@ -33,7 +36,8 @@ static void regressions(Gba *gba)
     program(gba, ram, sizeof(ram) / sizeof(*ram));
     CHECK(gba->cpu.cpsr == 0x1f && gba->cpu.r[13] == 0x03007f00);
     CHECK(read_at(gba, ROM_BASE + 4, 4) == ram[1]);
-    CHECK(!bus_write(gba, ROM_BASE, 4, 0));
+    CHECK(bus_write(gba, ROM_BASE, 4, 0));
+    CHECK(read_at(gba, ROM_BASE, 4) == ram[0]);
     for (unsigned i = 0; i < 4; ++i)
         CHECK(cpu_step(gba));
     CHECK(gba->cpu.r[0] == 7 && gba->cpu.r[1] == 0x02000000);
@@ -103,7 +107,7 @@ static void faults_and_cartridge(Gba *gba)
     CHECK(!gba_load_rom(gba, NULL, sizeof(rom)));
     CHECK(!gba_load_file(gba, "nonexistent/invalid.gba"));
     CHECK(!gba_load_file(gba, "."));
-    const uint32_t swi[] = {0xef000000};
+    const uint32_t swi[] = {0xeffe0000};
     program(gba, swi, 1);
     CHECK(!gba_run_frame(gba));
     const GbaFault *fault = gba_fault(gba);
@@ -111,12 +115,12 @@ static void faults_and_cartridge(Gba *gba)
     CHECK(fault->has_opcode && fault->opcode == swi[0] && !fault->thumb);
     CHECK(!gba_run_frame(gba) && fault->address == ROM_BASE);
 
-    const uint32_t conditional[] = {0x0f000000, 0xe12fff10, 0x0000df00};
+    const uint32_t conditional[] = {0x0ffe0000, 0xe12fff10, 0x0000dffe};
     program(gba, conditional, 3);
     gba->cpu.r[0] = ROM_BASE + 9;
     CHECK(!gba_run_frame(gba));
     CHECK(fault->kind == GBA_FAULT_SWI && fault->thumb && fault->has_opcode);
-    CHECK(fault->address == ROM_BASE + 8 && fault->opcode == 0xdf00);
+    CHECK(fault->address == ROM_BASE + 8 && fault->opcode == 0xdffe);
     gba_reset(gba);
     CHECK(fault->kind == GBA_FAULT_NONE);
     gba->cpu.r[0] = ROM_BASE + sizeof(rom) + 1;
@@ -263,6 +267,270 @@ static void integration(Gba *gba, const char *path)
     CHECK(gba_run_frame(gba) && pixel(gba, 16, 32) == 0xff0000ff);
 }
 
+static void write_at(Gba *gba, uint32_t address, unsigned width, uint32_t value)
+{
+    CHECK(bus_write(gba, address, width, value));
+}
+
+static void cpu_families(Gba *gba)
+{
+    const uint32_t code[] = {
+        0xe0020190, /* MUL r2,r0,r1 */
+        0xe0854190, /* UMULL r4,r5,r0,r1 */
+        0xe8a60037, /* STMIA r6!,{r0-r2,r4,r5} */
+        0xe9360380, /* LDMDB r6!,{r7-r9} */
+        0xe106a090, /* SWP r10,r0,[r6] */
+        0xe321f012, /* MSR CPSR_c,#0x12 */
+        0xe10fb000, /* MRS r11,CPSR */
+        0xe321f01f, /* MSR CPSR_c,#0x1f */
+        0xe12fff1c, /* BX r12 */
+        0xbc0cb403, /* PUSH {r0,r1}; POP {r2,r3} */
+        0xcf30c70c  /* STMIA r7!,{r2,r3}; LDMIA r7!,{r4,r5} */
+    };
+    program(gba, code, sizeof(code) / sizeof(*code));
+    gba->cpu.r[0] = UINT32_MAX;
+    gba->cpu.r[1] = 2;
+    gba->cpu.r[6] = 0x02000000;
+    gba->cpu.r[12] = ROM_BASE + 37;
+    for (unsigned i = 0; i < 5; ++i)
+        CHECK(cpu_step(gba));
+    CHECK(gba->cpu.r[2] == 0xfffffffe && gba->cpu.r[4] == 0xfffffffe && gba->cpu.r[5] == 1);
+    CHECK(gba->cpu.r[7] == 0xfffffffe && gba->cpu.r[8] == 0xfffffffe && gba->cpu.r[9] == 1);
+    CHECK(gba->cpu.r[10] == 0xfffffffe && read_at(gba, 0x02000008, 4) == UINT32_MAX);
+    CHECK(cpu_step(gba) && gba->cpu.r[13] == 0x03007fa0);
+    CHECK(cpu_step(gba) && gba->cpu.r[11] == 0x12);
+    CHECK(cpu_step(gba) && gba->cpu.r[13] == 0x03007f00);
+    CHECK(cpu_step(gba) && (gba->cpu.cpsr & 32));
+    gba->cpu.r[7] = 0x02000100;
+    CHECK(cpu_step(gba) && gba->cpu.r[13] == 0x03007ef8);
+    CHECK(cpu_step(gba) && gba->cpu.r[2] == UINT32_MAX && gba->cpu.r[3] == 2);
+    CHECK(cpu_step(gba) && read_at(gba, 0x02000104, 4) == 2);
+    write_at(gba, 0x02000108, 4, 17);
+    write_at(gba, 0x0200010c, 4, 29);
+    CHECK(cpu_step(gba) && gba->cpu.r[4] == 17 && gba->cpu.r[5] == 29);
+}
+
+static void synthetic_bios(void)
+{
+    Gba *gba = gba_create();
+    CHECK(gba);
+    char path[] = "/tmp/gba469-bios-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    FILE *file = fdopen(fd, "wb");
+    CHECK(file);
+    uint32_t vectors[] = {
+        0xe59ff018, /* Reset loads the ROM entry from 0x20. */
+        0xe1b0f00e, /* Undefined returns to the following instruction. */
+        0xe1b0f00e, /* SWI returns to ARM or Thumb. */
+        0xe25ef004, /* Prefetch abort return. */
+        0xe25ef008, /* Data abort return. */
+        0,
+        0xe25ef004, /* IRQ return. */
+        0xe25ef004,
+        ROM_BASE
+    };
+    uint8_t bios[0x4000] = {0};
+    for (unsigned i = 0; i < sizeof(vectors) / sizeof(*vectors); ++i)
+        for (unsigned j = 0; j < 4; ++j)
+            bios[i * 4 + j] = (uint8_t)(vectors[i] >> (8 * j));
+    CHECK(fwrite(bios, 1, sizeof(bios), file) == sizeof(bios));
+    CHECK(fclose(file) == 0);
+    CHECK(gba_load_bios(gba, path));
+    CHECK(unlink(path) == 0);
+    const uint32_t code[] = {0xe321f01f, 0xef060000, 0xe12fff10, 0x212adf08};
+    program(gba, code, sizeof(code) / sizeof(*code));
+    CHECK(gba->cpu.r[15] == 0 && gba->cpu.cpsr == 0xd3);
+    CHECK(read_at(gba, 0x20, 4) == ROM_BASE);
+    CHECK(cpu_step(gba) && gba->cpu.r[15] == ROM_BASE);
+    CHECK(cpu_step(gba) && gba->cpu.cpsr == 0x1f);
+    CHECK(read_at(gba, 0x20, 4) == gba->bios_latch);
+    CHECK(cpu_step(gba) && gba->cpu.r[15] == 8 && gba->cpu.r[14] == ROM_BASE + 8);
+    CHECK(gba->cpu.spsr[3] == 0x1f);
+    CHECK(cpu_step(gba) && gba->cpu.r[15] == ROM_BASE + 8 && gba->cpu.cpsr == 0x1f);
+    gba->cpu.r[0] = ROM_BASE + 13;
+    CHECK(cpu_step(gba) && cpu_step(gba) && gba->cpu.r[15] == 8);
+    CHECK(cpu_step(gba) && gba->cpu.cpsr == 0x3f);
+    write_at(gba, 0x04000200, 2, 1);
+    write_at(gba, 0x04000208, 2, 1);
+    irq_raise(gba, 1);
+    scheduler_step(gba);
+    CHECK(gba->cpu.r[15] == 0x18 && gba->cpu.r[14] == ROM_BASE + 18);
+    CHECK(gba->cpu.spsr[2] == 0x3f && (gba->cpu.cpsr & 31) == 0x12);
+    write_at(gba, 0x04000202, 2, 1);
+    scheduler_step(gba);
+    CHECK(gba->cpu.r[15] == ROM_BASE + 14 && gba->cpu.cpsr == 0x3f);
+    CHECK(cpu_step(gba) && gba->cpu.r[1] == 42);
+    gba_destroy(gba);
+}
+
+static void scheduler_fixture(Gba *gba)
+{
+    const uint32_t loop[] = {0xeafffffe};
+    program(gba, loop, 1);
+    CHECK(bus_cycles(gba, ROM_BASE, 4, false) == 8);
+    CHECK(bus_cycles(gba, ROM_BASE + 4, 4, true) == 6);
+    write_at(gba, 0x04000204, 2, 0x10);
+    CHECK(bus_cycles(gba, ROM_BASE + 4, 4, true) == 4);
+    write_at(gba, 0x04000100, 4, 0x0080fffe);
+    write_at(gba, 0x04000104, 4, 0x00c4ffff);
+    write_at(gba, 0x04000200, 2, 0x10);
+    write_at(gba, 0x04000301, 1, 0);
+    scheduler_step(gba);
+    CHECK(gba->cycles == 1 && !(read_at(gba, 0x04000202, 2) & 0x10));
+    scheduler_step(gba);
+    CHECK(gba->cycles == 2 && (read_at(gba, 0x04000202, 2) & 0x10));
+    scheduler_step(gba);
+    CHECK(!gba->halted && gba->cycles > 3);
+    write_at(gba, 0x04000202, 2, 0x10);
+    CHECK(!(read_at(gba, 0x04000202, 2) & 0x10));
+
+    write_at(gba, 0x02000000, 4, 0x04030201);
+    write_at(gba, 0x02000004, 4, 0x08070605);
+    for (unsigned i = 0; i < 2; ++i) {
+        write_at(gba, 0x040000b0 + 12 * i, 4, 0x02000000 + 4 * i);
+        write_at(gba, 0x040000b4 + 12 * i, 4, 0x03000000);
+        write_at(gba, 0x040000b8 + 12 * i, 4, 0xe6600001);
+    }
+    gba->cycle = HBLANK_START - 1;
+    display_tick(gba);
+    uint64_t start = gba->cycles;
+    scheduler_step(gba);
+    CHECK(gba->cycles - start == 9);
+    CHECK(read_at(gba, 0x03000000, 4) == 0x04030201 && gba->dma[1].pending);
+    scheduler_step(gba);
+    CHECK(read_at(gba, 0x03000000, 4) == 0x08070605);
+    CHECK((read_at(gba, 0x04000202, 2) & 0x300) == 0x300);
+    CHECK(gba->dma[0].dst == 0x03000000 && (gba->io[0xbb] & 128));
+    dma_request(gba, 2);
+    CHECK(gba->dma[0].pending && gba->dma[1].pending);
+}
+
+static void video_fixture(Gba *gba)
+{
+    gba_reset(gba);
+    write_at(gba, 0x05000002, 2, 31);
+    write_at(gba, 0x05000004, 2, 31 << 5);
+    write_at(gba, 0x05000202, 2, 31 << 10);
+    write_at(gba, 0x06000000, 2, 0x1111);
+    write_at(gba, 0x06010000, 2, 0x1111);
+    write_at(gba, 0x04000008, 2, 0x100);
+    write_at(gba, 0x04000000, 2, 0x100);
+    video_scanline(gba);
+    CHECK(pixel(gba, 0, 0) == 0xffff0000);
+    for (unsigned i = 1; i < 128; ++i)
+        write_at(gba, 0x07000000 + 8 * i, 2, 0x200);
+    write_at(gba, 0x04000000, 2, 0x1100);
+    video_scanline(gba);
+    CHECK(pixel(gba, 0, 0) == 0xff0000ff);
+    write_at(gba, 0x07000000, 2, 0x400);
+    write_at(gba, 0x04000050, 2, 0x100);
+    write_at(gba, 0x04000052, 2, 0x0808);
+    video_scanline(gba);
+    CHECK(pixel(gba, 0, 0) == 0xff7b007b);
+    write_at(gba, 0x07000000, 2, 0x800);
+    write_at(gba, 0x04000000, 2, 0x9100);
+    write_at(gba, 0x0400004a, 2, 0x0100);
+    video_scanline(gba);
+    CHECK(pixel(gba, 0, 0) == 0xffff0000 && pixel(gba, 4, 0) == 0xff000000);
+    write_at(gba, 0x0400000c, 2, 0x100);
+    for (unsigned mode = 1; mode <= 5; ++mode) {
+        write_at(gba, 0x04000000, 2, 0x400 | mode | (mode >= 4 ? 0x10 : 0));
+        if (mode <= 2)
+            write_at(gba, 0x06000000, 2, 0x0202);
+        else if (mode == 3)
+            write_at(gba, 0x06000000, 2, 31 << 5);
+        else if (mode == 4)
+            write_at(gba, 0x0600a000, 2, 0x0202);
+        else
+            write_at(gba, 0x0600a000, 2, 31 << 5);
+        video_scanline(gba);
+        CHECK(pixel(gba, 0, 0) == 0xff00ff00);
+    }
+}
+
+static void audio_fixture(Gba *gba)
+{
+    gba_reset(gba);
+    write_at(gba, 0x04000084, 1, 128);
+    write_at(gba, 0x04000082, 2, 0x0200);
+    write_at(gba, 0x040000a0, 4, 0x40404040);
+    write_at(gba, 0x04000100, 4, 0x0080fe00);
+    gba->halted = true;
+    for (unsigned i = 0; i < 512; ++i)
+        scheduler_step(gba);
+    int16_t stereo[4];
+    CHECK(gba_read_audio(gba, stereo, 2) == 1);
+    CHECK(stereo[0] == 4096 && stereo[1] == 0 && gba->audio.fifo[0].count == 3);
+    write_at(gba, 0x04000082, 2, 0);
+    write_at(gba, 0x04000080, 2, 0x1177);
+    write_at(gba, 0x04000062, 2, 0xf080);
+    write_at(gba, 0x04000064, 2, 0x8700);
+    for (unsigned i = 0; i < 512; ++i)
+        scheduler_step(gba);
+    CHECK(gba_read_audio(gba, stereo, 2) == 1 && stereo[0] != 0 && stereo[0] == stereo[1]);
+}
+
+static void flash_unlock(Gba *gba, unsigned command)
+{
+    write_at(gba, 0x0e005555, 1, 0xaa);
+    write_at(gba, 0x0e002aaa, 1, 0x55);
+    write_at(gba, 0x0e005555, 1, command);
+}
+
+static void save_fixture(void)
+{
+    Gba *gba = gba_create();
+    CHECK(gba);
+    uint8_t rom[192] = "FLASH1M_V";
+    CHECK(gba_load_rom(gba, rom, sizeof(rom)) && gba->save.type == GBA_SAVE_FLASH128);
+    flash_unlock(gba, 0x90);
+    CHECK(read_at(gba, 0x0e000000, 1) == 0xc2);
+    write_at(gba, 0x0e000000, 1, 0xf0);
+    flash_unlock(gba, 0xb0);
+    write_at(gba, 0x0e000000, 1, 1);
+    flash_unlock(gba, 0xa0);
+    write_at(gba, 0x0e000000, 1, 0x34);
+    char path[] = "/tmp/gba469-save-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0 && close(fd) == 0);
+    CHECK(!gba_load_save(gba, path));
+    CHECK(read_at(gba, 0x0e000000, 1) == 0x34);
+    CHECK(gba_flush_save(gba, path));
+    CHECK(gba_load_rom(gba, rom, sizeof(rom)) && gba_load_save(gba, path));
+    CHECK(read_at(gba, 0x0e000000, 1) == 0xff);
+    flash_unlock(gba, 0xb0);
+    write_at(gba, 0x0e000000, 1, 1);
+    CHECK(read_at(gba, 0x0e000000, 1) == 0x34 && unlink(path) == 0);
+
+    memcpy(rom, "EEPROM_V", sizeof("EEPROM_V"));
+    CHECK(gba_load_rom(gba, rom, sizeof(rom)) && gba->save.type == GBA_SAVE_EEPROM512);
+    const uint32_t addr = 0x0d000000;
+    write_at(gba, addr, 2, 1);
+    write_at(gba, addr, 2, 0);
+    for (unsigned i = 0; i < 6; ++i)
+        write_at(gba, addr, 2, i == 5);
+    for (unsigned i = 0; i < 64; ++i)
+        write_at(gba, addr, 2, !(i & 1));
+    write_at(gba, addr, 2, 0);
+    CHECK(read_at(gba, addr, 2) == 1 && gba->save.bytes[8] == 0xaa);
+    write_at(gba, addr, 2, 1);
+    write_at(gba, addr, 2, 1);
+    for (unsigned i = 0; i < 6; ++i)
+        write_at(gba, addr, 2, i == 5);
+    write_at(gba, addr, 2, 0);
+    for (unsigned i = 0; i < 4; ++i)
+        CHECK(read_at(gba, addr, 2) == 0);
+    for (unsigned i = 0; i < 64; ++i)
+        CHECK(read_at(gba, addr, 2) == !(i & 1));
+
+    memcpy(rom, "SRAM_V", sizeof("SRAM_V"));
+    CHECK(gba_load_rom(gba, rom, sizeof(rom)) && gba->save.type == GBA_SAVE_SRAM);
+    write_at(gba, 0x0e000100, 1, 0x5a);
+    CHECK(read_at(gba, 0x0e008100, 1) == 0x5a);
+    gba_destroy(gba);
+}
+
 int main(int argc, char **argv)
 {
     CHECK(argc == 2);
@@ -274,6 +542,12 @@ int main(int argc, char **argv)
     video_memory(gba);
     video_fetch(gba);
     hardware(gba);
+    cpu_families(gba);
+    synthetic_bios();
+    scheduler_fixture(gba);
+    video_fixture(gba);
+    audio_fixture(gba);
+    save_fixture();
     integration(gba, argv[1]);
     gba_destroy(gba);
     puts("Core and cartridge tests passed");

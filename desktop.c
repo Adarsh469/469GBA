@@ -31,6 +31,7 @@ static bool run_frame(Gba *gba)
     const GbaFault *fault = gba_fault(gba);
     const char *reason = fault->kind == GBA_FAULT_FETCH ? "invalid fetch" :
                          fault->kind == GBA_FAULT_DATA ? "invalid data access" :
+                         fault->kind == GBA_FAULT_SWI ? "unknown BIOS SWI" :
                          "unsupported instruction";
     fprintf(stderr, "%s %s at 0x%08" PRIx32, fault->thumb ? "Thumb" : "ARM",
             reason, fault->address);
@@ -38,15 +39,66 @@ static bool run_frame(Gba *gba)
         fprintf(stderr, ", opcode 0x%0*" PRIx32, fault->thumb ? 4 : 8, fault->opcode);
     if (fault->kind == GBA_FAULT_DATA)
         fprintf(stderr, ", data address 0x%08" PRIx32, fault->data_address);
+    if (fault->kind == GBA_FAULT_SWI)
+        fprintf(stderr, ", service 0x%02" PRIx32, fault->data_address);
     fputc('\n', stderr);
     return false;
 }
 
-static void pace(double *deadline, uint64_t frequency)
+typedef struct {
+    double *work, sum, elapsed;
+    size_t count, capacity, missed, underruns;
+    bool enabled, incomplete;
+} Stats;
+
+static void record_work(Stats *stats, double ms)
+{
+    if (!stats->enabled)
+        return;
+    if (stats->count == stats->capacity) {
+        if (stats->capacity > SIZE_MAX / sizeof(double) / 2) {
+            stats->incomplete = true;
+            return;
+        }
+        size_t capacity = stats->capacity ? stats->capacity * 2 : 1024;
+        double *work = realloc(stats->work, capacity * sizeof(*work));
+        if (!work) {
+            stats->incomplete = true;
+            return;
+        }
+        stats->work = work;
+        stats->capacity = capacity;
+    }
+    stats->work[stats->count++] = ms;
+    stats->sum += ms;
+}
+
+static int compare_work(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static void print_stats(Stats *stats)
+{
+    if (!stats->count)
+        return;
+    qsort(stats->work, stats->count, sizeof(*stats->work), compare_work);
+    size_t p95 = stats->count - stats->count / 20 - 1;
+    printf("%zu frames, %.3f Hz, work mean %.3f ms, p95 %.3f ms, "
+           "%zu missed deadlines, %zu audio underruns%s\n",
+           stats->count, stats->elapsed > 0 ? stats->count / stats->elapsed : 0,
+           stats->sum / stats->count, stats->work[p95], stats->missed,
+           stats->underruns, stats->incomplete ? " (incomplete samples)" : "");
+}
+
+static void pace(double *deadline, uint64_t frequency, Stats *stats)
 {
     const double frame_ticks = (double)frequency * (1232 * 228) / 16777216;
     *deadline += frame_ticks;
     double now = (double)SDL_GetPerformanceCounter();
+    if (*deadline < now)
+        ++stats->missed;
     if (*deadline + frame_ticks < now)
         *deadline = now;
     while (now < *deadline) {
@@ -57,7 +109,25 @@ static void pace(double *deadline, uint64_t frequency)
     }
 }
 
-static bool desktop(Gba *gba, unsigned long limit)
+/* 512 samples at 32 kHz is exactly 16 ms, including on SDL's dummy driver. */
+enum { PLAYBACK_RATE = 32000 };
+
+static size_t playback_samples(int16_t *samples, size_t count, unsigned *phase)
+{
+    size_t output = 0;
+    for (size_t i = 0; i < count; ++i) {
+        *phase += PLAYBACK_RATE;
+        if (*phase >= GBA_AUDIO_RATE) {
+            *phase -= GBA_AUDIO_RATE;
+            samples[output * 2] = samples[i * 2];
+            samples[output * 2 + 1] = samples[i * 2 + 1];
+            ++output;
+        }
+    }
+    return output;
+}
+
+static bool desktop(Gba *gba, unsigned long limit, Stats *stats)
 {
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         fprintf(stderr, "SDL: %s\n", SDL_GetError());
@@ -76,12 +146,24 @@ static bool desktop(Gba *gba, unsigned long limit)
                         SDL_TEXTUREACCESS_STREAMING, GBA_WIDTH, GBA_HEIGHT);
     }
 
+    SDL_AudioDeviceID audio = 0;
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
+        SDL_AudioSpec spec = {.freq = PLAYBACK_RATE, .format = AUDIO_S16SYS,
+                              .channels = 2, .samples = 512};
+        audio = SDL_OpenAudioDevice(NULL, 0, &spec, NULL, 0);
+    }
+    if (!audio)
+        fprintf(stderr, "SDL audio unavailable: %s\n", SDL_GetError());
+    bool playing = false;
+    unsigned audio_phase = 0;
     bool sdl_ok = texture != NULL, core_ok = true, running = true;
     bool focused = window && (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS);
     uint16_t pressed = 0;
     uint64_t frequency = SDL_GetPerformanceFrequency();
-    double deadline = (double)SDL_GetPerformanceCounter();
+    uint64_t start = SDL_GetPerformanceCounter();
+    double deadline = (double)start;
     for (unsigned long i = 0; sdl_ok && (!limit || i < limit); ++i) {
+        uint64_t frame_start = SDL_GetPerformanceCounter();
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_QUIT)
@@ -105,15 +187,40 @@ static bool desktop(Gba *gba, unsigned long limit)
         core_ok = run_frame(gba);
         if (!core_ok)
             break;
+        if (audio) {
+            int16_t samples[2048];
+            size_t count = gba_read_audio(gba, samples, 1024);
+            count = playback_samples(samples, count, &audio_phase);
+            unsigned queued = SDL_GetQueuedAudioSize(audio);
+            if (playing && !queued) {
+                ++stats->underruns;
+                SDL_PauseAudioDevice(audio, 1);
+                playing = false;
+            }
+            if (queued + count * 4 <= 16384 &&
+                SDL_QueueAudio(audio, samples, (uint32_t)(count * 4)) != 0) {
+                fprintf(stderr, "SDL audio queue: %s\n", SDL_GetError());
+                SDL_CloseAudioDevice(audio);
+                audio = 0;
+            }
+            if (audio && !playing && SDL_GetQueuedAudioSize(audio) >= 8192) {
+                SDL_PauseAudioDevice(audio, 0);
+                playing = true;
+            }
+        }
         sdl_ok = SDL_UpdateTexture(texture, NULL, gba_framebuffer(gba),
                                    GBA_WIDTH * (int)sizeof(uint32_t)) == 0 &&
                  SDL_RenderClear(renderer) == 0 &&
                  SDL_RenderCopy(renderer, texture, NULL, NULL) == 0;
         if (sdl_ok) {
             SDL_RenderPresent(renderer);
-            pace(&deadline, frequency);
+            record_work(stats, (SDL_GetPerformanceCounter() - frame_start) * 1000.0 / frequency);
+            pace(&deadline, frequency, stats);
         }
     }
+    stats->elapsed = (double)(SDL_GetPerformanceCounter() - start) / frequency;
+    if (audio)
+        SDL_CloseAudioDevice(audio);
     if (!sdl_ok)
         fprintf(stderr, "SDL: %s\n", SDL_GetError());
     if (texture)
@@ -126,11 +233,48 @@ static bool desktop(Gba *gba, unsigned long limit)
     return sdl_ok && core_ok;
 }
 
+static bool save_type(const char *name, GbaSaveType *type)
+{
+    static const char *const names[] = {
+        "auto", "none", "sram", "flash64", "flash128", "eeprom512", "eeprom8k"
+    };
+    for (unsigned i = 0; i < sizeof(names) / sizeof(*names); ++i) {
+        if (!strcmp(name, names[i])) {
+            *type = (GbaSaveType)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static char *save_path(const char *rom)
+{
+    const char *base = strrchr(rom, '/');
+    base = base ? base + 1 : rom;
+    const char *extension = strrchr(base, '.');
+    size_t stem = extension && extension != base ? (size_t)(extension - rom) : strlen(rom);
+    if (stem > SIZE_MAX - 5)
+        return NULL;
+    char *path = malloc(stem + 5);
+    if (path) {
+        memcpy(path, rom, stem);
+        memcpy(path + stem, ".sav", 5);
+        if (!strcmp(path, rom)) {
+            free(path);
+            return NULL;
+        }
+    }
+    return path;
+}
+
 int main(int argc, char **argv)
 {
     bool headless = false;
     unsigned long frames = 0;
-    const char *path = NULL;
+    const char *path = NULL, *bios = NULL;
+    GbaSaveType type = GBA_SAVE_AUTO;
+    bool has_override = false;
+    Stats stats = {0};
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--headless") == 0 && !headless) {
             headless = true;
@@ -141,6 +285,14 @@ int main(int argc, char **argv)
             frames = strtoul(count, &end, 10);
             if (*count < '0' || *count > '9' || *end || errno || !frames)
                 goto usage;
+        } else if (!bios && !strcmp(argv[i], "--bios") && i + 1 < argc) {
+            bios = argv[++i];
+        } else if (!has_override && !strcmp(argv[i], "--save-type") && i + 1 < argc) {
+            has_override = save_type(argv[++i], &type);
+            if (!has_override)
+                goto usage;
+        } else if (!stats.enabled && !strcmp(argv[i], "--stats")) {
+            stats.enabled = true;
         } else if (!path && argv[i][0] != '-') {
             path = argv[i];
         } else {
@@ -155,21 +307,43 @@ int main(int argc, char **argv)
         fputs("Out of memory\n", stderr);
         return EXIT_FAILURE;
     }
-    bool ok = gba_load_file(gba, path);
-    if (!ok) {
+    char *save = save_path(path);
+    bool ok = false, loaded = false;
+    gba_set_save_type(gba, type);
+    if (bios && !gba_load_bios(gba, bios)) {
+        fprintf(stderr, "Cannot load BIOS %s (expected exactly 16384 bytes)\n", bios);
+    } else if (!gba_load_file(gba, path)) {
         fprintf(stderr, "Cannot load %s (expected a readable 192-byte to 32-MiB ROM)\n", path);
+    } else if (!save || !gba_load_save(gba, save)) {
+        fprintf(stderr, "Cannot use adjacent save for %s\n", path);
     } else if (headless) {
-        for (unsigned long i = 0; i < frames && ok; ++i)
+        loaded = ok = true;
+        uint64_t frequency = SDL_GetPerformanceFrequency(), start = SDL_GetPerformanceCounter();
+        for (unsigned long i = 0; i < frames && ok; ++i) {
+            uint64_t frame_start = SDL_GetPerformanceCounter();
             ok = run_frame(gba);
+            if (ok)
+                record_work(&stats, (SDL_GetPerformanceCounter() - frame_start) * 1000.0 / frequency);
+        }
+        stats.elapsed = (double)(SDL_GetPerformanceCounter() - start) / frequency;
         if (ok)
             printf("Ran %lu frames\n", frames);
     } else {
-        ok = desktop(gba, frames);
+        loaded = true;
+        ok = desktop(gba, frames, &stats);
     }
+    if (loaded && !gba_flush_save(gba, save)) {
+        fprintf(stderr, "Cannot write save %s\n", save);
+        ok = false;
+    }
+    if (stats.enabled)
+        print_stats(&stats);
+    free(stats.work);
+    free(save);
     gba_destroy(gba);
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 
 usage:
-    fprintf(stderr, "Usage: %s [--headless] [--frames N] ROM.gba\n", argv[0]);
+    fprintf(stderr, "Usage: %s [--bios PATH] [--save-type TYPE] [--stats] [--headless] [--frames N] ROM.gba\n", argv[0]);
     return EXIT_FAILURE;
 }
