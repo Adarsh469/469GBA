@@ -1,11 +1,14 @@
+#define _POSIX_C_SOURCE 200809L
 #include "gba.h"
 
 #include <SDL.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static uint16_t button(SDL_Scancode key)
 {
@@ -47,7 +50,7 @@ static bool run_frame(Gba *gba)
 
 typedef struct {
     double *work, sum, elapsed;
-    size_t count, capacity, missed, underruns;
+    size_t count, capacity, missed, queue_empty_events;
     bool enabled, incomplete;
 } Stats;
 
@@ -86,10 +89,10 @@ static void print_stats(Stats *stats)
     qsort(stats->work, stats->count, sizeof(*stats->work), compare_work);
     size_t p95 = stats->count - stats->count / 20 - 1;
     printf("%zu frames, %.3f Hz, work mean %.3f ms, p95 %.3f ms, "
-           "%zu missed deadlines, %zu audio underruns%s\n",
+           "%zu missed deadlines, %zu audio queue-empty events%s\n",
            stats->count, stats->elapsed > 0 ? stats->count / stats->elapsed : 0,
            stats->sum / stats->count, stats->work[p95], stats->missed,
-           stats->underruns, stats->incomplete ? " (incomplete samples)" : "");
+           stats->queue_empty_events, stats->incomplete ? " (incomplete samples)" : "");
 }
 
 static void pace(double *deadline, uint64_t frequency, Stats *stats)
@@ -193,7 +196,7 @@ static bool desktop(Gba *gba, unsigned long limit, Stats *stats)
             count = playback_samples(samples, count, &audio_phase);
             unsigned queued = SDL_GetQueuedAudioSize(audio);
             if (playing && !queued) {
-                ++stats->underruns;
+                ++stats->queue_empty_events;
                 SDL_PauseAudioDevice(audio, 1);
                 playing = false;
             }
@@ -267,6 +270,30 @@ static char *save_path(const char *rom)
     return path;
 }
 
+static int lock_save(const char *path)
+{
+    size_t length = strlen(path);
+    char *lock_path = length <= SIZE_MAX - 6 ? malloc(length + 6) : NULL;
+    if (!lock_path) {
+        errno = ENOMEM;
+        return -1;
+    }
+    memcpy(lock_path, path, length);
+    memcpy(lock_path + length, ".lock", 6);
+    int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    int error = errno;
+    free(lock_path);
+    if (fd >= 0) {
+        struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+        if (fcntl(fd, F_SETLK, &lock) == 0)
+            return fd;
+        error = errno;
+        close(fd);
+    }
+    errno = error;
+    return -1;
+}
+
 int main(int argc, char **argv)
 {
     bool headless = false;
@@ -307,17 +334,40 @@ int main(int argc, char **argv)
         fputs("Out of memory\n", stderr);
         return EXIT_FAILURE;
     }
-    char *save = save_path(path);
-    bool ok = false, loaded = false;
+    char *save = NULL;
+    int lock = -1;
+    bool ok = false;
     gba_set_save_type(gba, type);
     if (bios && !gba_load_bios(gba, bios)) {
         fprintf(stderr, "Cannot load BIOS %s (expected exactly 16384 bytes)\n", bios);
-    } else if (!gba_load_file(gba, path)) {
+        goto done;
+    }
+    if (!gba_load_file(gba, path)) {
         fprintf(stderr, "Cannot load %s (expected a readable 192-byte to 32-MiB ROM)\n", path);
-    } else if (!save || !gba_load_save(gba, save)) {
-        fprintf(stderr, "Cannot use adjacent save for %s\n", path);
-    } else if (headless) {
-        loaded = ok = true;
+        goto done;
+    }
+    if (gba_has_save(gba)) {
+        save = save_path(path);
+        if (!save) {
+            fprintf(stderr, "Cannot use adjacent save for %s\n", path);
+            goto done;
+        }
+        lock = lock_save(save);
+        if (lock < 0) {
+            if (errno == EAGAIN || errno == EACCES)
+                fprintf(stderr, "Cannot lock save %s (another instance may be using it): %s\n",
+                        save, strerror(errno));
+            else
+                fprintf(stderr, "Cannot lock save %s: %s\n", save, strerror(errno));
+            goto done;
+        }
+        if (!gba_load_save(gba, save)) {
+            fprintf(stderr, "Cannot load save %s\n", save);
+            goto done;
+        }
+    }
+    if (headless) {
+        ok = true;
         uint64_t frequency = SDL_GetPerformanceFrequency(), start = SDL_GetPerformanceCounter();
         for (unsigned long i = 0; i < frames && ok; ++i) {
             uint64_t frame_start = SDL_GetPerformanceCounter();
@@ -329,13 +379,16 @@ int main(int argc, char **argv)
         if (ok)
             printf("Ran %lu frames\n", frames);
     } else {
-        loaded = true;
         ok = desktop(gba, frames, &stats);
     }
-    if (loaded && !gba_flush_save(gba, save)) {
+    if (ok && save && !gba_flush_save(gba, save)) {
         fprintf(stderr, "Cannot write save %s\n", save);
         ok = false;
     }
+
+done:
+    if (lock >= 0)
+        close(lock);
     if (stats.enabled)
         print_stats(&stats);
     free(stats.work);

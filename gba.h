@@ -34,6 +34,7 @@ bool gba_load_rom(Gba *gba, const void *data, size_t size);
 bool gba_load_file(Gba *gba, const char *path);
 /* Set an override before loading a cartridge. */
 bool gba_set_save_type(Gba *gba, GbaSaveType type);
+bool gba_has_save(const Gba *gba);
 bool gba_load_save(Gba *gba, const char *path);
 bool gba_flush_save(Gba *gba, const char *path);
 bool gba_load_bios(Gba *gba, const char *path);

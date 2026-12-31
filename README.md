@@ -20,7 +20,10 @@ implementations of common BIOS services. Unimplemented services report their
 SWI number and stop execution. The desktop accepts `--frames N` for a bounded
 run. `--headless --frames N` runs unpaced and initializes neither SDL video nor
 SDL audio. `--stats` reports host frame rate, mean and p95 frame work, missed
-pacing deadlines, and audio queue underruns. Headless rate measures throughput.
+pacing deadlines, and `audio queue-empty events`. The last metric counts
+desktop frame polls that find SDL's playing queue empty. It is a lower bound
+on starvation because polling can miss gaps between frames. Headless rate
+measures throughput.
 
 | Keyboard | GBA |
 | --- | --- |
@@ -36,8 +39,12 @@ The desktop clears held buttons when it loses focus.
 
 Save from the game's own menu, then close the emulator normally. The emulator
 writes changed backup memory to an adjacent `<stem>.sav` by atomically replacing
-the previous file. Launching the same ROM again reloads that file after checking
-its size. The cartridge directory needs to be writable to create a save.
+the previous file on clean completion. A core or presentation failure leaves
+the existing file intact. Save-enabled sessions hold a nonblocking advisory
+lock in the adjacent `<stem>.sav.lock` from before loading the save through
+shutdown. The lock file stays in place between sessions. Launching the same ROM
+again reloads the save after checking its size. The cartridge directory needs
+to be writable for the save and lock files.
 
 Save type is inferred from the ROM's backup-library signature. Use
 `--save-type auto|none|sram|flash64|flash128|eeprom512|eeprom8k` to set an explicit
@@ -49,6 +56,7 @@ select the larger geometry from the DMA command or a matching existing save.
 
 ```sh
 make test
+make test-desktop
 ./gba469 demo.gba
 ./gba469 --headless --frames 10 demo.gba
 ```
@@ -63,36 +71,42 @@ banking, synthetic BIOS reset and exception returns, IRQ and HALT, bus and
 timer behavior, DMA arbitration, display modes and compositing, synthetic PSG
 and FIFO audio, and backup memory round trips. The tests and both homebrew
 ROM boots also passed with GCC AddressSanitizer and UndefinedBehaviorSanitizer.
-Leak detection was disabled under the sandbox tracing environment. The synthetic BIOS is assembled
-from original fixture instructions in the test and has no retail firmware data.
+Leak detection was disabled under the sandbox tracing environment. The tests
+assemble the synthetic BIOS from original fixture instructions.
 
 The official GBArcade v0.1.4 release and mGBA test suite v0-r76 were exercised from
-local copies. An X11 run of commit `dfd0d9e` verified the menu and Brick Break
-paddle movement through the normal CLI. It sustained 120.09 seconds of GBArcade
-input and rendered 7,500 frames at 59.727 Hz, with 6.530 ms mean work, 8.519 ms
-p95 work, seven missed deadlines, and zero audio underruns using the SDL dummy
-audio sink. After a game-over, later inputs selected Asteroids. A separate
-framebuffer-driven run on the timing follow-up stayed in Brick Break for 7,200
-consecutive emulated frames and reached Level 2. [GBArcade release](https://github.com/emmabritton/gba_gbarcade/releases/tag/v0.1.4) · [mGBA test suite](https://github.com/mgba-emu/suite)
+local copies. An X11 run of `e017509` stayed in Brick Break for 120.03 seconds
+with zero restarts. It rendered 8,040 frames at 59.728 Hz, with 7.404 ms mean
+work, 9.790 ms p95 work, 10 missed deadlines, and zero observed empty-queue
+polls using SDL dummy audio. [GBArcade release](https://github.com/emmabritton/gba_gbarcade/releases/tag/v0.1.4) · [mGBA test suite](https://github.com/mgba-emu/suite)
 
-Observed test counts at `e017509` from mGBA suite v0-r76 with direct boot and HLE.
+A separate 120-frame SDL dummy smoke run after the timer and review fixes printed:
 
-| Group | Passed |
-| --- | ---: |
-| Memory | 1496 / 1552 |
-| I/O reads | 123 / 123 |
-| Timing | 1192 / 1920 |
-| Timer count-up | 413 / 936 |
-| Timer IRQ | 3 / 90 |
-| Shifter | 140 / 140 |
-| Carry | 93 / 93 |
-| Multiply long | 52 / 72 |
-| BIOS math | 615 / 615 |
-| DMA | 1148 / 1256 |
-| Miscellaneous edge cases | 7 / 10 |
+```text
+120 frames, 59.727 Hz, work mean 5.627 ms, p95 8.405 ms, 0 missed deadlines, 0 audio queue-empty events
+```
 
-The suite's video group provides visual checks without an aggregate counter.
-The original framebuffer tests cover modes 0–5.
+Observed mGBA suite v0-r76 counts with direct boot and HLE, before and after the
+timer and review follow-ups.
+
+| Group | Before (`e017509`) | After |
+| --- | ---: | ---: |
+| Memory | 1496 / 1552 | 1496 / 1552 |
+| I/O reads | 123 / 123 | 123 / 123 |
+| Timing | 1192 / 1920 | 1212 / 1920 |
+| Timer count-up | 413 / 936 | 582 / 936 |
+| Timer IRQ | 3 / 90 | 90 / 90 |
+| Shifter | 140 / 140 | 140 / 140 |
+| Carry | 93 / 93 | 93 / 93 |
+| Multiply long | 52 / 72 | 52 / 72 |
+| BIOS math | 615 / 615 | 615 / 615 |
+| DMA | 1148 / 1256 | 1148 / 1256 |
+| Miscellaneous edge cases | 7 / 10 | 3 / 10 |
+
+The miscellaneous regression is in the HBlank-bit-start timing test. Its
+reported transition values changed after the timer-bus correction. The suite's
+video group provides visual checks without an aggregate counter. The original
+framebuffer tests cover modes 0–5.
 
 ## Hardware coverage and limits
 

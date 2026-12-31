@@ -56,6 +56,11 @@ bool gba_set_save_type(Gba *gba, GbaSaveType type)
     return true;
 }
 
+bool gba_has_save(const Gba *gba)
+{
+    return save_size(gba->save.type) != 0;
+}
+
 bool gba_load_save(Gba *gba, const char *path)
 {
     Save *save = &gba->save;
