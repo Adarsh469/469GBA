@@ -23,7 +23,7 @@ typedef struct {
 typedef struct {
     uint32_t src, dst, latch;
     unsigned remaining;
-    bool pending, sequential;
+    bool pending, sequential, capture_last;
 } Dma;
 
 typedef struct {
@@ -101,6 +101,7 @@ static inline uint32_t le32(const uint8_t *p)
 void irq_raise(Gba *gba, unsigned mask);
 void keypad_check(Gba *gba);
 void dma_request(Gba *gba, unsigned timing);
+void dma_capture(Gba *gba);
 void dma_fifo(Gba *gba, unsigned fifo);
 void io_written(Gba *gba, unsigned offset, unsigned width, unsigned old_control);
 unsigned bus_cycles(const Gba *gba, uint32_t address, unsigned width, bool sequential);

@@ -327,6 +327,7 @@ bool bios_hle(Gba *gba, unsigned call)
     case 1: {
         unsigned flags = r[0];
         gba->io[0] = 0x80;
+        gba->io[1] = 0;
         if (flags & 1) memset(gba->ewram, 0, sizeof(gba->ewram));
         if (flags & 2) memset(gba->iwram, 0, 0x7e00);
         if (flags & 4) memset(gba->palette, 0, sizeof(gba->palette));
@@ -339,6 +340,7 @@ bool bios_hle(Gba *gba, unsigned call)
             video_reference_write(gba, 0x28, 24);
             memset(gba->io + 0xb0, 0, 0x60);
             memset(gba->io + 0x200, 0, 10);
+            gba->irq_due = 0;
             memset(gba->dma, 0, sizeof(gba->dma));
             memset(gba->timers, 0, sizeof(gba->timers));
             gba->io[0x21] = gba->io[0x27] = gba->io[0x31] = gba->io[0x37] = 1;

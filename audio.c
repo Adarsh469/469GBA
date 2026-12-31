@@ -165,6 +165,7 @@ void audio_tick(Gba *gba)
         sequence(gba);
     int out[2] = {0, 0};
     if (gba->io[0x84] & 128) {
+        int bias = (int)(le16(gba->io + 0x88) & 0x3ff);
         unsigned route = gba->io[0x81], volume = gba->io[0x80], mix = gba->io[0x82];
         for (unsigned i = 0; i < 4; ++i) {
             int sample = psg_sample(gba, i);
@@ -176,9 +177,11 @@ void audio_tick(Gba *gba)
             out[side] = out[side] * (1 << (mix & 3)) / 16;
             for (unsigned i = 0; i < 2; ++i)
                 if (gba->io[0x83] & (1u << (i * 4 + 1 - side)))
-                    out[side] += audio->fifo[i].sample * (mix & (4u << i) ? 2 : 1);
-            if (out[side] > 511) out[side] = 511;
-            if (out[side] < -512) out[side] = -512;
+                    out[side] += audio->fifo[i].sample * (mix & (4u << i) ? 4 : 2);
+            int biased = out[side] + bias;
+            if (biased > 1023) biased = 1023;
+            if (biased < 0) biased = 0;
+            out[side] = biased - 512;
         }
     }
     if (audio->count == 4096) {

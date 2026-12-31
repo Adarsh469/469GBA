@@ -62,6 +62,7 @@ static void schedule_dma(Gba *gba, unsigned channel, bool fifo)
     dma->remaining = fifo ? 4 : count ? count : mask + 1;
     dma->pending = true;
     dma->sequential = false;
+    dma->capture_last = false;
 }
 
 void dma_request(Gba *gba, unsigned timing)
@@ -69,6 +70,16 @@ void dma_request(Gba *gba, unsigned timing)
     for (unsigned channel = 0; channel < 4; ++channel)
         if ((dma_control(gba, channel) & 0xb000) == (0x8000 | timing << 12))
             schedule_dma(gba, channel, false);
+}
+
+void dma_capture(Gba *gba)
+{
+    if (gba->line < 2 || gba->line >= GBA_HEIGHT + 2 ||
+        (dma_control(gba, 3) & 0xb800) != 0xb000)
+        return;
+    schedule_dma(gba, 3, false);
+    if (gba->line == GBA_HEIGHT + 1)
+        gba->dma[3].capture_last = true;
 }
 
 void dma_fifo(Gba *gba, unsigned fifo)
@@ -187,7 +198,7 @@ static void transfer(Gba *gba, unsigned channel)
         dma->pending = false;
         if (control & 0x4000)
             irq_raise(gba, 0x100u << channel);
-        if (!timing || !(control & 0x200))
+        if (!timing || !(control & 0x200) || dma->capture_last)
             gba->io[0xbb + 12 * channel] &= 0x7f;
         else if (dst_mode == 3)
             dma->dst = le32(gba->io + 0xb4 + 12 * channel) & (channel == 3 ? 0x0fffffff : 0x07ffffff);
@@ -225,7 +236,7 @@ void scheduler_step(Gba *gba)
     }
     if (pending && !gba->wait_irq)
         gba->halted = false;
-    bool eligible = gba->irq_due && gba->cycles >= gba->irq_due &&
+    bool eligible = pending && gba->irq_due && gba->cycles >= gba->irq_due &&
                     (gba->io[0x208] & 1) && !(gba->cpu.cpsr & 0x80);
     if (eligible && cpu_irq(gba)) {
         gba->halted = false;

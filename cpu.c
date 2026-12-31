@@ -254,6 +254,7 @@ static bool block(Gba *gba, unsigned rn, unsigned list, bool load,
     uint32_t address = (up ? base + (pre ? 4 : 0) : end + (pre ? 0 : 4)) & ~3u;
     unsigned bank = bank_index(cpu->cpsr);
     bool restore = user && load && (list & 0x8000) && bank;
+    bool update_base = writeback && !(load && (list & (1u << rn)));
     for (unsigned i = first; i < 16; ++i) {
         if (!(list & (1u << i)))
             continue;
@@ -266,8 +267,11 @@ static bool block(Gba *gba, unsigned rn, unsigned list, bool load,
             if (!bus_read(gba, address, 4, &value))
                 goto fault;
             if (i == 15) {
-                if (restore)
+                if (restore) {
+                    if (update_base)
+                        cpu->r[rn] = end;
                     set_cpsr(cpu, cpu->spsr[bank]);
+                }
                 set_reg(cpu, 15, value);
             } else {
                 *slot = value;
@@ -281,12 +285,8 @@ static bool block(Gba *gba, unsigned rn, unsigned list, bool load,
         }
         address += 4;
     }
-    if (writeback && !(load && (list & (1u << rn)))) {
-        if (restore && rn >= 13 && rn < 15 && bank != bank_index(cpu->cpsr))
-            cpu->bank[bank][rn - 8] = end;
-        else
-            cpu->r[rn] = end;
-    }
+    if (update_base && !restore)
+        cpu->r[rn] = end;
     internal_cycles(gba, load);
     return true;
 

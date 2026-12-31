@@ -93,8 +93,11 @@ static int transformed_bg(const Gba *gba, unsigned bg, unsigned mode,
             return -1;
         unsigned offset = (unsigned)(sy * width + sx);
         unsigned page = mode != 3 && (gba->io[0] & 16) ? 0xa000 : 0;
-        return mode == 4 ? (int)palette_color(gba, gba->vram[page + offset]) :
-                           (int)(le16(gba->vram + page + 2 * offset) & 0x7fff);
+        if (mode == 4) {
+            unsigned index = gba->vram[page + offset];
+            return index ? (int)palette_color(gba, index) : -1;
+        }
+        return (int)(le16(gba->vram + page + 2 * offset) & 0x7fff);
     }
     int size = 128 << (cnt >> 14);
     if (cnt & 0x2000) {
@@ -209,7 +212,7 @@ static unsigned blend(const Gba *gba, Pixel top, Pixel below, unsigned mask)
     unsigned cnt = le16(gba->io + 0x50), effect = (cnt >> 6) & 3;
     bool alpha = (mask & 32) && (top.semi || (effect == 1 && (cnt & (1u << top.layer)))) &&
                  (cnt & (0x100u << below.layer));
-    bool brightness = (mask & 32) && !top.semi && effect >= 2 && (cnt & (1u << top.layer));
+    bool brightness = (mask & 32) && effect >= 2 && (cnt & (1u << top.layer));
     if (!alpha && !brightness)
         return top.color;
     unsigned result = 0;

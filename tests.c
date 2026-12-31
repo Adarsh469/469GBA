@@ -310,6 +310,21 @@ static void cpu_families(Gba *gba)
     CHECK(cpu_step(gba) && gba->cpu.r[4] == 17 && gba->cpu.r[5] == 29);
 }
 
+static void fiq_writeback_fixture(Gba *gba)
+{
+    const uint32_t code[] = {0xe8f88001}; /* LDMIA r8!,{r0,pc}^ */
+    program(gba, code, 1);
+    gba->cpu.r[8] = 0x76543210;
+    cpu_exception(&gba->cpu, 0x11, ROM_BASE, ROM_BASE + 4);
+    gba->cpu.r[8] = 0x02000000;
+    write_at(gba, 0x02000000, 4, 42);
+    write_at(gba, 0x02000004, 4, ROM_BASE + 4);
+    CHECK(cpu_step(gba) && gba->cpu.cpsr == 0x1f && gba->cpu.r[15] == ROM_BASE + 4);
+    CHECK(gba->cpu.r[0] == 42 && gba->cpu.r[8] == 0x76543210);
+    cpu_exception(&gba->cpu, 0x11, 0x1c, ROM_BASE + 8);
+    CHECK(gba->cpu.r[8] == 0x02000008);
+}
+
 static void hle_fixture(Gba *gba)
 {
     const uint32_t code[] = {0xef090000, 0xef0a0000, 0xe5912000, 0xe3a00001, 0x12345678};
@@ -350,6 +365,17 @@ static void hle_fixture(Gba *gba)
         scheduler_step(gba);
     CHECK(!gba->hle_irq && gba->cpu.r[2] == 7 && gba->cpu.r[15] == ROM_BASE);
     CHECK(gba->cpu.r[13] == 0x03007f00);
+}
+
+static void register_reset_fixture(Gba *gba)
+{
+    const uint32_t code[] = {0xef010000}; /* RegisterRamReset */
+    program(gba, code, 1);
+    write_at(gba, 0x04000000, 2, 0x1f04);
+    write_at(gba, 0x02000000, 4, 0x12345678);
+    CHECK(cpu_step(gba));
+    CHECK(read_at(gba, 0x04000000, 2) == 0x0080);
+    CHECK(read_at(gba, 0x02000000, 4) == 0x12345678);
 }
 
 static void synthetic_bios(void)
@@ -501,6 +527,44 @@ static void scheduler_fixture(Gba *gba)
     CHECK(cpu_step(gba) && gba->step_cycles == 1);
 }
 
+static void capture_fixture(Gba *gba)
+{
+    gba_reset(gba);
+    write_at(gba, 0x02000000, 4, 0x22221111);
+    write_at(gba, 0x02000004, 4, 0x44443333);
+    write_at(gba, 0x040000d4, 4, 0x02000000);
+    write_at(gba, 0x040000d8, 4, 0x06000000);
+    write_at(gba, 0x040000dc, 4, 0xf2600001);
+    gba->line = 1;
+    gba->cycle = HBLANK_START - 1;
+    display_tick(gba);
+    CHECK(!gba->dma[3].pending);
+    gba->line = 2;
+    gba->cycle = HBLANK_START - 1;
+    display_tick(gba);
+    CHECK(gba->dma[3].pending);
+    scheduler_step(gba);
+    CHECK(read_at(gba, 0x06000000, 2) == 0x1111);
+    CHECK((read_at(gba, 0x040000de, 2) & 0x8000) && (read_at(gba, 0x04000202, 2) & 0x800));
+    write_at(gba, 0x04000202, 2, 0x800);
+    gba->line = 161;
+    gba->cycle = HBLANK_START - 1;
+    display_tick(gba);
+    scheduler_step(gba);
+    CHECK(read_at(gba, 0x06000000, 2) == 0x2222);
+    CHECK(!(read_at(gba, 0x040000de, 2) & 0x8000) && (read_at(gba, 0x04000202, 2) & 0x800));
+    gba->line = 162;
+    gba->cycle = HBLANK_START - 1;
+    display_tick(gba);
+    CHECK(!gba->dma[3].pending);
+    write_at(gba, 0x040000dc, 4, 0xb0000001);
+    gba->line = 3;
+    gba->cycle = HBLANK_START - 1;
+    display_tick(gba);
+    scheduler_step(gba);
+    CHECK(read_at(gba, 0x06000000, 2) == 0x1111 && !(gba->io[0xdf] & 128));
+}
+
 static void video_fixture(Gba *gba)
 {
     gba_reset(gba);
@@ -532,6 +596,14 @@ static void video_fixture(Gba *gba)
     write_at(gba, 0x04000052, 2, 0x0808);
     video_scanline(gba);
     CHECK(pixel(gba, 0, 0) == 0xff7b007b);
+    write_at(gba, 0x04000050, 2, 0x0090);
+    write_at(gba, 0x04000054, 2, 8);
+    video_scanline(gba);
+    CHECK(pixel(gba, 0, 0) == 0xff7b7bff);
+    write_at(gba, 0x04000050, 2, 0x0190);
+    video_scanline(gba);
+    CHECK(pixel(gba, 0, 0) == 0xff7b007b);
+    write_at(gba, 0x04000050, 2, 0);
     write_at(gba, 0x07000000, 2, 0x800);
     write_at(gba, 0x04000000, 2, 0x9100);
     write_at(gba, 0x0400004a, 2, 0x0100);
@@ -559,6 +631,14 @@ static void video_fixture(Gba *gba)
         video_scanline(gba);
         CHECK(pixel(gba, 0, 0) == 0xff00ff00);
     }
+    write_at(gba, 0x04000000, 2, 0x1404);
+    write_at(gba, 0x07000000, 2, 0);
+    write_at(gba, 0x07000004, 2, 0x0600); /* Bitmap OBJ tile 512, priority 1 */
+    write_at(gba, 0x06014000, 2, 0x1111);
+    write_at(gba, 0x06000000, 2, 0x0200);
+    video_scanline(gba);
+    CHECK(pixel(gba, 0, 0) == 0xff0000ff && pixel(gba, 1, 0) == 0xff00ff00);
+    write_at(gba, 0x04000000, 2, 0x0415);
     gba->line = 7;
     write_at(gba, 0x04000028, 4, 0x100);
     write_at(gba, 0x0400002c, 4, 0);
@@ -584,7 +664,11 @@ static void audio_fixture(Gba *gba)
         scheduler_step(gba);
     int16_t stereo[4];
     CHECK(gba_read_audio(gba, stereo, 2) == 1);
-    CHECK(stereo[0] == 4096 && stereo[1] == 0 && gba->audio.fifo[0].count == 3);
+    CHECK(stereo[0] == 8192 && stereo[1] == 0 && gba->audio.fifo[0].count == 3);
+    write_at(gba, 0x04000082, 2, 0x0204);
+    for (unsigned i = 0; i < 512; ++i)
+        scheduler_step(gba);
+    CHECK(gba_read_audio(gba, stereo, 2) == 1 && stereo[0] == 16384 && stereo[1] == 0);
     write_at(gba, 0x04000082, 2, 0);
     write_at(gba, 0x04000080, 2, 0x1177);
     write_at(gba, 0x04000062, 2, 0xf080);
@@ -603,7 +687,7 @@ static void audio_fixture(Gba *gba)
     for (unsigned i = 0; i < 4; ++i)
         scheduler_step(gba);
     CHECK(!gba->dma[1].pending && (gba->io[0xc7] & 128));
-    CHECK(gba->audio.fifo[0].count == 17 && gba->dma[1].src == 0x02000010);
+    CHECK(gba->audio.fifo[0].count == 16 && gba->dma[1].src == 0x02000010);
 }
 
 static void flash_unlock(Gba *gba, unsigned command)
@@ -678,10 +762,13 @@ int main(int argc, char **argv)
     video_fetch(gba);
     hardware(gba);
     cpu_families(gba);
+    fiq_writeback_fixture(gba);
     hle_fixture(gba);
+    register_reset_fixture(gba);
     synthetic_bios();
     timer_bus_fixture(gba);
     scheduler_fixture(gba);
+    capture_fixture(gba);
     video_fixture(gba);
     audio_fixture(gba);
     save_fixture();

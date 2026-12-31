@@ -22,6 +22,7 @@ bool display_tick(Gba *gba)
             irq_raise(gba, 2);
         if (gba->line < GBA_HEIGHT)
             dma_request(gba, 2);
+        dma_capture(gba);
     }
     if (gba->cycle == LINE_CYCLES) {
         gba->cycle = 0;
