@@ -166,6 +166,7 @@ void audio_tick(Gba *gba)
     int out[2] = {0, 0};
     if (gba->io[0x84] & 128) {
         int bias = (int)(le16(gba->io + 0x88) & 0x3ff);
+        int span = bias > 511 ? bias : 1023 - bias;
         unsigned route = gba->io[0x81], volume = gba->io[0x80], mix = gba->io[0x82];
         for (unsigned i = 0; i < 4; ++i) {
             int sample = psg_sample(gba, i);
@@ -181,11 +182,9 @@ void audio_tick(Gba *gba)
             int biased = out[side] + bias;
             if (biased > 1023) biased = 1023;
             if (biased < 0) biased = 0;
-            /* PWM clips around the bias. Remove that idle level for host PCM. */
-            int centered = biased - bias;
-            if (centered > 511) centered = 511;
-            if (centered < -512) centered = -512;
-            out[side] = centered;
+            /* Center at idle, using the wider side of the PWM range for PCM scale. */
+            int pcm = (biased - bias) * 32768 / span;
+            out[side] = pcm > INT16_MAX ? INT16_MAX : pcm;
         }
     }
     if (audio->count == 4096) {
@@ -193,8 +192,8 @@ void audio_tick(Gba *gba)
         --audio->count;
     }
     unsigned index = (audio->read + audio->count++) & 4095;
-    audio->samples[index][0] = (int16_t)(out[0] * 64);
-    audio->samples[index][1] = (int16_t)(out[1] * 64);
+    audio->samples[index][0] = (int16_t)out[0];
+    audio->samples[index][1] = (int16_t)out[1];
 }
 
 size_t gba_read_audio(Gba *gba, int16_t *stereo, size_t frames)

@@ -199,11 +199,13 @@ static bool desktop(Gba *gba, unsigned long limit, Stats *stats)
             size_t count = gba_read_audio(gba, samples, 1024);
             count = playback_samples(samples, count, &audio_phase);
             unsigned queued = SDL_GetQueuedAudioSize(audio);
-            stats->audio_monitored = true;
-            if (playing && !queued) {
-                ++stats->queue_empty_events;
-                SDL_PauseAudioDevice(audio, 1);
-                playing = false;
+            if (playing) {
+                stats->audio_monitored = true;
+                if (!queued) {
+                    ++stats->queue_empty_events;
+                    SDL_PauseAudioDevice(audio, 1);
+                    playing = false;
+                }
             }
             if (queued + count * 4 <= 16384 &&
                 SDL_QueueAudio(audio, samples, (uint32_t)(count * 4)) != 0) {

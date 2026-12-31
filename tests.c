@@ -716,7 +716,22 @@ static void audio_bias_fixture(Gba *gba)
     write_at(gba, 0x04000088, 2, 1020);
     for (unsigned i = 0; i < 512; ++i)
         scheduler_step(gba);
-    CHECK(gba_read_audio(gba, stereo, 1) == 1 && stereo[0] == 3 * 64 && stereo[1] == 0);
+    CHECK(gba_read_audio(gba, stereo, 1) == 1 && stereo[0] == 3 * 32768 / 1020 && stereo[1] == 0);
+
+    gba_reset(gba);
+    gba->halted = true;
+    write_at(gba, 0x04000084, 1, 128);
+    write_at(gba, 0x04000088, 2, 0);
+    write_at(gba, 0x04000082, 2, 0x222c); /* Both full-volume FIFOs routed left. */
+    write_at(gba, 0x040000a0, 4, 0x50505050);
+    write_at(gba, 0x040000a4, 4, 0x70707050);
+    write_at(gba, 0x04000100, 4, 0x0080fe01);
+    for (unsigned i = 0; i < 512; ++i)
+        scheduler_step(gba);
+    CHECK(gba_read_audio(gba, stereo, 1) == 1 && stereo[0] == 640 * 32768 / 1023 && stereo[1] == 0);
+    for (unsigned i = 0; i < 512; ++i)
+        scheduler_step(gba);
+    CHECK(gba_read_audio(gba, stereo, 1) == 1 && stereo[0] == 768 * 32768 / 1023 && stereo[1] == 0);
 }
 
 static void audio_fixture(Gba *gba)

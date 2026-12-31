@@ -73,6 +73,8 @@ def stats_fixture(executable):
         env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
         headless = subprocess.check_output(command + ["--headless"], env=env, timeout=5)
         assert b"audio queue-empty events unavailable" in headless, headless
+        startup = subprocess.check_output(command[:5] + ["1", str(rom)], env=env, timeout=5)
+        assert b"audio queue-empty events unavailable" in startup, startup
         desktop = subprocess.check_output(command, env=env, timeout=5)
         assert re.search(rb"\b\d+ audio queue-empty events", desktop), desktop
         env["SDL_AUDIODRIVER"] = "no-such-driver"
